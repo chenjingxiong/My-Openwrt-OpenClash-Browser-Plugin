@@ -1,0 +1,83 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Validate version
+        id: version
+        shell: bash
+        run: |
+          PKG_VER="$(node -p "require('./package.json').version")"
+          echo "pkg_ver=$PKG_VER" >> "$GITHUB_OUTPUT"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG_VER="${GITHUB_REF#refs/tags/v}"
+            echo "tag=v$TAG_VER" >> "$GITHUB_OUTPUT"
+            if [[ "$TAG_VER" != "$PKG_VER" ]]; then
+              echo "::error::Tag version ($TAG_VER) does not match package.json version ($PKG_VER)"
+              exit 1
+            fi
+          else
+            echo "tag=v$PKG_VER" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck & test
+        run: |
+          npm run typecheck
+          npm test
+
+      - name: Build (generic defaults only)
+        run: |
+          if [ -f local.config.json ]; then
+            echo "::error::local.config.json must never be committed to the repository"
+            exit 1
+          fi
+          npm run build
+          MANIFEST_VER="$(node -p "require('./dist/manifest.json').version")"
+          if [[ "$MANIFEST_VER" != "${{ steps.version.outputs.pkg_ver }}" ]]; then
+            echo "::error::dist/manifest.json version ($MANIFEST_VER) != package.json (${{ steps.version.outputs.pkg_ver }})"
+            exit 1
+          fi
+
+      - name: Package extension zip
+        id: pkg
+        shell: bash
+        run: |
+          VER="${{ steps.version.outputs.pkg_ver }}"
+          ZIP="openwrt-openclash-plugin-v${VER}.zip"
+          (cd dist && zip -r "../${ZIP}" .)
+          sha256sum "$ZIP" > "${ZIP}.sha256"
+          echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.version.outputs.tag }}"
+          ZIP="${{ steps.pkg.outputs.zip }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ZIP" "${ZIP}.sha256" --clobber
+          else
+            gh release create "$TAG" "$ZIP" "${ZIP}.sha256" \
+              --title "$TAG" \
+              --generate-notes
+          fi

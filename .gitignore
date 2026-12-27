@@ -1,0 +1,10 @@
+# 构建产物：仅本地编译结果，不纳入仓库
+dist/
+
+# 本地私密配置（真实路由器 / 订阅服务器信息），绝不提交
+local.config.json
+
+# 依赖与缓存
+node_modules/
+coverage/
+*.zip

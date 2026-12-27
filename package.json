@@ -1,0 +1,28 @@
+{
+  "name": "my-openwrt-openclash-browser-plugin",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Chrome/Edge 浏览器插件：在浏览器内管理 OpenWrt 路由器的 DHCP、DNS 与 OpenClash 规则，并可视化总览内网状态",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build": "node scripts/build.mjs",
+    "check": "npm run typecheck && npm run test && npm run build",
+    "icons": "node scripts/gen-icons.mjs"
+  },
+  "dependencies": {
+    "htm": "^3.1.1",
+    "preact": "^11.3.0"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.3.10",
+    "@types/node": "^22.0.0",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.9.0",
+    "vitest": "^5.1.2"
+  }
+}
