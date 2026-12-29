@@ -103,7 +103,7 @@ function DnsPanel({ ctx }: { ctx: RouterContext }) {
       <div class="form-grid mt">
         <${Field} label="域名后缀" hint=${wild.domain && !isValidHostname(wild.domain) ? '域名格式无效' : ''}><input class="mono" value=${wild.domain} placeholder="uecast.cn" onInput=${(e: InputEvent) => setWild({ ...wild, domain: (e.currentTarget as HTMLInputElement).value })} /></${Field}>
         <${Field} label="IPv4"><input class="mono" value=${wild.ip} placeholder="192.168.9.8" onInput=${(e: InputEvent) => setWild({ ...wild, ip: (e.currentTarget as HTMLInputElement).value })} /></${Field}>
-        <div class="actions"><${Btn} kind="primary" disabled=${!wildValid || !uci?.dnsmasq} onClick=${() => void run('添加泛解析', async () => { await api.addWildcard(wild.domain.trim().toLowerCase(), wild.ip.trim()); await api.applyDhcpDns(); setWild({ domain: '', ip: '' }); })}>添加</${Btn}</div>
+        <div class="actions"><${Btn} kind="primary" disabled=${!wildValid || !uci?.dnsmasq} onClick=${() => void run('添加泛解析', async () => { await api.addWildcard(wild.domain.trim().toLowerCase(), wild.ip.trim()); await api.applyDhcpDns(); setWild({ domain: '', ip: '' }); })}>添加</${Btn}></div>
       </div>
     </${Card}>
   </div>`;

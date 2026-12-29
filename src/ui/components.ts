@@ -25,7 +25,7 @@ export const Badge = ({ tone, children }: { tone?: 'ok' | 'warn' | 'bad' | 'info
 export const Dot = ({ status, title }: { status: 'ok' | 'warn' | 'bad' | 'off'; title?: string }) => html`<span class=${cls('dot', `dot-${status}`)} title=${title} aria-label=${title}></span>`;
 
 export const Field = ({ label, hint, children, class: klass }: { label: string; hint?: string; children: ComponentChildren; class?: string }) =>
-  html`<label class=${cls('field', klass)}><span class="field-label">${label}</span>${children}${hint && html`<span class="field-hint muted">${hint}</span>`}</label>`;
+  html`<label class=${cls('field', klass)}><span class="field-label">${label}</span>${children}<span class="field-hint muted" title=${hint || undefined}>${hint ?? ''}</span></label>`;
 
 export const ProgressBar = ({ value, tone }: { value: number; tone?: 'ok' | 'warn' | 'bad' }) =>
   html`<div class="progress" role="progressbar" aria-valuenow=${value} aria-valuemin="0" aria-valuemax="100"><div class=${cls('progress-bar', tone && `tone-${tone}`)} style=${`width:${Math.max(0, Math.min(100, value))}%`}></div></div>`;
