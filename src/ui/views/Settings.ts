@@ -240,7 +240,7 @@ function PanelsSection({ dash }: { dash: DashProps }) {
     }
   };
   const cols: Column<OnePanelProfile>[] = [
-    { title: '名称', render: (p) => html`<strong>${p.name}</strong>` },
+    { title: '名称', render: (p) => html`<strong>${hostDisplayName(p.name, p.baseUrl)}</strong>` },
     { title: '面板地址', render: (p) => html`<a class="mono small" href=${p.baseUrl} target="_blank" rel="noreferrer">${hostDisplayName('', p.baseUrl)}</a>` },
     {
       title: '',

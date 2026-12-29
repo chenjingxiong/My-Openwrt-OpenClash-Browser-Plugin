@@ -23,6 +23,7 @@ import {
   looksLikeCertificate,
   looksLikePrivateKey,
   normalizeProxyPass,
+  normalizeProxyTarget,
   parseDomainList,
   pickCertificate,
   sanitizeAlias,
@@ -99,6 +100,9 @@ const HOST_HEADER_OPTIONS = [
 ];
 
 const hostOnly = (primaryDomain: string): string => primaryDomain.split(':')[0] ?? primaryDomain;
+
+// 面板展示名：默认名称（如 1Panel 1）后附面板地址主机，便于一眼区分不同面板。
+const panelLabel = (p: OnePanelProfile): string => hostDisplayName(p.name, p.baseUrl);
 
 // ---------- 主视图 ----------
 
@@ -181,7 +185,7 @@ export function OnePanelView({ dash }: { dash: DashProps }) {
       render: ({ conn, site }) => html`<div>
         <a class="mono" href=${siteUrl(site)} target="_blank" rel="noreferrer">${site.primaryDomain}</a>
         ${site.remark && html` <span class="muted small">${site.remark}</span>`}
-        <div class="muted small">${site.alias}${manyPanels ? ` · ${conn.profile.name}` : ''}</div>
+        <div class="muted small">${site.alias}${manyPanels ? ` · ${panelLabel(conn.profile)}` : ''}</div>
       </div>`,
     },
     { title: '类型', render: ({ site }) => SITE_TYPE_LABEL[site.type] ?? site.type },
@@ -215,7 +219,7 @@ export function OnePanelView({ dash }: { dash: DashProps }) {
         <${Btn} size="sm" kind="ghost" onClick=${() => setEditor({ kind: 'proxy', conn, site })}>反代</${Btn}>
         <${Btn} size="sm" kind="ghost" onClick=${() => setEditor({ kind: 'https', conn, site })}>HTTPS</${Btn}>
         <${Btn} size="sm" kind="ghost" onClick=${() => setEditor({ kind: 'domain', conn, site })}>域名</${Btn}>
-        <${Btn} size="sm" kind="danger" disabled=${busyKey === `${conn.profile.id}:${site.id}`} onClick=${() => void (confirm(`在「${conn.profile.name}」删除网站 ${site.primaryDomain}？此操作会删除该面板上的站点配置目录。`) ? act(`${conn.profile.id}:${site.id}`, () => conn.client.deleteWebsite(site.id), '网站已删除') : void 0)}>删除</${Btn}>
+        <${Btn} size="sm" kind="danger" disabled=${busyKey === `${conn.profile.id}:${site.id}`} onClick=${() => void (confirm(`在「${panelLabel(conn.profile)}」删除网站 ${site.primaryDomain}？此操作会删除该面板上的站点配置目录。`) ? act(`${conn.profile.id}:${site.id}`, () => conn.client.deleteWebsite(site.id), '网站已删除') : void 0)}>删除</${Btn}>
       </div>`,
     },
   ];
@@ -229,25 +233,28 @@ export function OnePanelView({ dash }: { dash: DashProps }) {
   if (!connsQ.data && connsQ.error) return html`<${ErrorBox} error=${connsQ.error} onRetry=${connsQ.refresh} />`;
 
   return html`<div>
-    <${Card} title="1Panel 面板" subtitle="勾选要查看 / 下发配置的面板；接口版本（v1 / v2）自动识别" actions=${html`<div class="row">
+    <${QuickAddProxy} targets=${targets} sites=${sitesQ.data ?? []} router=${dash.selected?.ctx ?? null} onDeployed=${() => void sitesQ.refresh()} onMore=${() => setShowCreate(true)} />
+    <${Card} title="1Panel 面板" subtitle="点击卡片选择要查看 / 下发配置的面板（再次点击取消）；接口版本（v1 / v2）自动识别" actions=${html`<div class="row">
       <${Btn} size="sm" kind="ghost" onClick=${() => setPicked(null)}>全部面板</${Btn}>
       <${Btn} size="sm" kind="ghost" onClick=${() => setPicked([])}>清空</${Btn}>
       <${Btn} size="sm" kind="ghost" onClick=${reload}>重新连接</${Btn}>
     </div>`}>
       <div class="panel-list">
-        ${conns.map((c) => html`<div key=${c.profile.id} class=${cls('panel-item', !isOnline(c) && 'off')}>
+        ${conns.map((c) => {
+          const pickedOn = isOnline(c) && targets.some((t) => t.profile.id === c.profile.id);
+          return html`<div key=${c.profile.id} class=${cls('panel-item', !isOnline(c) && 'off', pickedOn && 'picked', isOnline(c) && 'clickable')} title=${isOnline(c) ? (pickedOn ? '点击取消选择该面板' : '点击选择该面板') : undefined} onClick=${isOnline(c) ? () => togglePick(c.profile.id, !pickedOn) : undefined}>
           <div class="row between">
-            <label class="checkbox">
-              <input type="checkbox" disabled=${!isOnline(c)} checked=${isOnline(c) && targets.some((t) => t.profile.id === c.profile.id)} onChange=${(e: InputEvent) => togglePick(c.profile.id, (e.currentTarget as HTMLInputElement).checked)} />
-              <strong>${c.profile.name}</strong>
-            </label>
-            <a class="small" href=${c.profile.baseUrl} target="_blank" rel="noreferrer">打开面板 ↗</a>
+            <strong>${panelLabel(c.profile)}</strong>
+            <span class="row" style="gap:8px">
+              ${isOnline(c) && (pickedOn ? html`<span class="picked-mark">✓ 选中</span>` : html`<span class="muted small">未选中</span>`)}
+              <a class="small" href=${c.profile.baseUrl} target="_blank" rel="noreferrer" onClick=${(e: TargetedEvent<HTMLAnchorElement, MouseEvent>) => e.stopPropagation()}>打开面板 ↗</a>
+            </span>
           </div>
-          <div class="muted small mono">${hostDisplayName('', c.profile.baseUrl)}</div>
           ${isOnline(c)
             ? html`<div class="row small"><span class="tone-ok">已连接 · /api/${c.client.version} · ${c.latencyMs} ms</span><span class="muted">${siteCount(c.profile.id) === null ? '' : `${siteCount(c.profile.id)} 个网站`}</span></div>`
             : html`<div class="small tone-bad">${c.error}</div>`}
-        </div>`)}
+        </div>`;
+        })}
         ${conns.length === 0 && html`<div class="muted small">加载中…</div>`}
       </div>
       ${picked !== null && targets.length === 0 && html`<div class="warn-box">未选择任何面板。<${Btn} size="sm" kind="ghost" onClick=${() => setPicked(null)}>选择全部面板</${Btn}></div>`}
@@ -265,7 +272,7 @@ export function OnePanelView({ dash }: { dash: DashProps }) {
         <${Btn} kind="ghost" onClick=${() => void sitesQ.refresh()}>刷新</${Btn}>
         ${sitesQ.loading && html`<${Spinner} />`}
       </div>
-      ${(sitesQ.data ?? []).filter((p) => p.error).map((p) => html`<${ErrorBox} key=${p.conn.profile.id} error=${`${p.conn.profile.name}：${p.error}`} onRetry=${sitesQ.refresh} />`)}
+      ${(sitesQ.data ?? []).filter((p) => p.error).map((p) => html`<${ErrorBox} key=${p.conn.profile.id} error=${`${panelLabel(p.conn.profile)}：${p.error}`} onRetry=${sitesQ.refresh} />`)}
       ${targets.length === 0 ? html`<${Empty}>没有可用的面板</${Empty}>` : html`<${DataTable} columns=${cols} rows=${filtered} rowKey=${(r: SiteRow) => `${r.conn.profile.id}:${r.site.id}`} empty=${sitesQ.loading ? '加载中…' : '没有符合条件的网站'} />`}
     </${Card}>
   </div>`;
@@ -468,7 +475,7 @@ function CreateProxyForm({ targets, sites, router, onDeployed, onCancel }: { tar
   const portChips = COMMON_PORTS[draft.scheme];
 
   const resultCols: Column<Online>[] = [
-    { title: '面板', render: (t) => html`<strong>${t.profile.name}</strong>` },
+    { title: '面板', render: (t) => html`<strong>${panelLabel(t.profile)}</strong>` },
     {
       title: '结果',
       render: (t) => {
@@ -484,7 +491,7 @@ function CreateProxyForm({ targets, sites, router, onDeployed, onCancel }: { tar
   ];
 
   const perPanelCols: Column<PanelMeta>[] = [
-    { title: '面板', render: (m) => html`<div><strong>${m.conn.profile.name}</strong><div class="muted small mono">${m.conn.profile.baseUrl}</div></div>` },
+    { title: '面板', render: (m) => html`<div><strong>${panelLabel(m.conn.profile)}</strong><div class="muted small mono">${m.conn.profile.baseUrl}</div></div>` },
     {
       title: '分组',
       render: (m) => html`<select disabled=${m.groups.length === 0} value=${effective(m.conn.profile.id, 'group')} onChange=${(e: SelectEvent) => override('group', m.conn.profile.id, e.currentTarget.value)}>
@@ -536,7 +543,7 @@ function CreateProxyForm({ targets, sites, router, onDeployed, onCancel }: { tar
           const m = metaById.get(t.profile.id);
           const isConflict = conflicts.has(t.profile.id);
           return html`<div key=${t.profile.id} class=${cls('panel-item', (isConflict || (m && m.error)) && 'off')}>
-            <div class="row between"><strong>${t.profile.name}</strong>${isConflict ? html`<${Badge} tone="warn">域名已存在，将跳过</${Badge}>` : ready.includes(t) ? html`<${Badge} tone="ok">将创建</${Badge}>` : html`<${Badge} tone="warn">待配置</${Badge}>`}</div>
+            <div class="row between"><strong>${panelLabel(t.profile)}</strong>${isConflict ? html`<${Badge} tone="warn">域名已存在，将跳过</${Badge}>` : ready.includes(t) ? html`<${Badge} tone="ok">将创建</${Badge}>` : html`<${Badge} tone="warn">待配置</${Badge}>`}</div>
             <div class="muted small mono">${t.profile.baseUrl}</div>
             ${m?.error && html`<div class="small tone-bad">${m.error}</div>`}
           </div>`;
@@ -639,6 +646,138 @@ function CreateProxyForm({ targets, sites, router, onDeployed, onCancel }: { tar
   </div>`;
 }
 
+
+// ---------- 快捷添加反向代理（域名 / 目标 / 证书，其余参数自动推断） ----------
+
+const CERT_NONE = '';
+const CERT_AUTO = 'auto';
+
+interface QuickMeta {
+  conn: Online;
+  groups: PanelGroup[];
+  certificates: PanelCertificate[];
+  error: string | null;
+}
+
+function QuickAddProxy({ targets, sites, router, onDeployed, onMore }: { targets: Online[]; sites: PanelSites[]; router: RouterContext | null; onDeployed: () => void; onMore: () => void }) {
+  const [domain, setDomain] = useState('');
+  const [target, setTarget] = useState('');
+  const [certChoice, setCertChoice] = useState(CERT_NONE);
+  const [running, setRunning] = useState(false);
+  const [results, setResults] = useState<{ label: string; level: 'ok' | 'skip' | 'bad'; message: string }[] | null>(null);
+
+  const targetKey = targets.map((t) => t.profile.id).join('|');
+  const metaQ = useAsync(
+    () =>
+      Promise.all(
+        targets.map(async (conn): Promise<QuickMeta> => {
+          try {
+            const [groups, certificates] = await Promise.all([conn.client.groups(), conn.client.certificates()]);
+            return { conn, groups, certificates, error: null };
+          } catch (e) {
+            return { conn, groups: [], certificates: [], error: errMsg(e) };
+          }
+        }),
+      ),
+    [targetKey],
+  );
+  const lanQ = useAsync(() => loadLanHosts(router), [router]);
+  const lanHosts = lanQ.data ?? [];
+  const metas = metaQ.data ?? [];
+  const metaById = new Map(metas.map((m) => [m.conn.profile.id, m]));
+
+  const d = domain.trim().toLowerCase();
+  const domainValid = isValidSiteDomain(d) && !d.startsWith('*.');
+  const proxy = normalizeProxyTarget(target);
+  const alias = domainValid ? sanitizeAlias(d) : '';
+  const aliasOk = alias !== '' && isValidAlias(alias);
+  const conflicts = domainValid ? sites.filter((p) => p.sites.some((w) => hostOnly(w.primaryDomain) === d)) : [];
+  const groupIdFor = (m: QuickMeta): number => Number((m.groups.find((g) => g.isDefault) ?? m.groups[0])?.id ?? 0);
+  // HTTPS 自动推断：不选证书仅 HTTP；「自动」按域名匹配各面板已有证书；指定证书则仅该面板启用 HTTPS，其余跳过。
+  const planFor = (m: QuickMeta): { plan: HttpsPlan; skip: string | null } => {
+    if (certChoice === CERT_NONE) return { plan: { mode: 'none' }, skip: null };
+    const [pid, cid] = certChoice.split(':');
+    const cert =
+      certChoice === CERT_AUTO
+        ? pickCertificate(m.certificates, d)
+        : pid === m.conn.profile.id
+          ? m.certificates.find((c) => String(c.id) === cid)
+          : undefined;
+    return cert?.hasPem
+      ? { plan: { mode: 'existing', websiteSSLId: cert.id, httpConfig: 'HTTPToHTTPS' }, skip: null }
+      : { plan: { mode: 'none' }, skip: certChoice === CERT_AUTO ? '没有覆盖该域名的证书' : '未指定该面板的证书' };
+  };
+  const planByPanel = new Map(metas.filter((m) => !m.error && groupIdFor(m) > 0).map((m) => [m.conn.profile.id, planFor(m)]));
+  const conflictIds = new Set(conflicts.map((p) => p.conn.profile.id));
+  const toCreate = metas.filter((m) => planByPanel.get(m.conn.profile.id)?.skip === null && !conflictIds.has(m.conn.profile.id));
+  const canSubmit = !running && domainValid && aliasOk && proxy !== null && toCreate.length > 0;
+
+  const run = async () => {
+    if (!domainValid || !aliasOk || !proxy) return;
+    setRunning(true);
+    setResults([]);
+    const out: { label: string; level: 'ok' | 'skip' | 'bad'; message: string }[] = [];
+    for (const t of targets) {
+      const label = panelLabel(t.profile);
+      const m = metaById.get(t.profile.id);
+      if (conflictIds.has(t.profile.id)) {
+        out.push({ label, level: 'skip', message: '该面板已存在该域名' });
+        continue;
+      }
+      if (!m || m.error || groupIdFor(m) === 0) {
+        out.push({ label, level: 'skip', message: m?.error ? `连接失败：${m.error}` : '没有可用的网站分组' });
+        continue;
+      }
+      const { plan, skip } = planFor(m);
+      if (skip) {
+        out.push({ label, level: 'skip', message: skip });
+        continue;
+      }
+      try {
+        const res = await deployProxySite(t.client, { primaryDomain: d, alias, otherDomains: [], listenPort: 0, proxy, groupId: groupIdFor(m), remark: '', https: plan });
+        out.push({ label, level: 'ok', message: plan.mode === 'existing' ? `已创建并启用 HTTPS：${res.url}` : `已创建（仅 HTTP）：${res.url}` });
+      } catch (e) {
+        out.push({ label, level: 'bad', message: errMsg(e) });
+      }
+    }
+    setResults(out);
+    setRunning(false);
+    toast(out.some((r) => r.level === 'ok') ? 'ok' : 'error', out.some((r) => r.level === 'ok') ? '反向代理创建完成' : '没有创建成功的面板');
+    onDeployed();
+  };
+
+  return html`<${Card} title="快捷添加反向代理" subtitle="只需域名、反代目标与证书：选了证书自动启用 HTTPS（HTTP 自动跳转），不选则仅 HTTP；别名、分组、端口等其余参数按默认值自动处理" actions=${html`<${Btn} size="sm" kind="ghost" onClick=${onMore}>更多设置</${Btn}>`}>
+    ${targets.length === 0
+      ? html`<div class="warn-box">没有可用的面板：等待连接，或在下方「1Panel 面板」卡片点击选择，或到 <a href="#settings">设置</a> 添加面板。</div>`
+      : html`<div>
+          <div class="form-grid">
+            <${Field} label="域名" hint=${domain && !domainValid ? '需为域名或 IP（可带 :端口），不能是泛域名' : conflicts.length > 0 ? `${conflicts.map((p) => panelLabel(p.conn.profile)).join('、')} 已存在该域名，将在这些面板跳过` : '即访问该站点使用的域名'}>
+              <input class="mono" value=${domain} placeholder="gitlab.example.com" onInput=${(e: InputEvent) => setDomain(e.currentTarget.value)} />
+            </${Field}>
+            <${Field} label="目标（转发到内网服务）" hint=${target && !proxy ? '格式：IP或主机名[:端口]，或 http(s)://…，不含路径' : proxy ? `转发到 ${proxy}` : '例如 192.168.1.10:3000，可从下拉中选择 DHCP 主机'}>
+              <input class="mono" value=${target} placeholder="192.168.1.10:3000" onInput=${(e: InputEvent) => setTarget(e.currentTarget.value)} list="quickadd-lan-hosts" />
+              <datalist id="quickadd-lan-hosts">${lanHosts.map((h) => html`<option key=${h.ip} value=${h.ip}>${h.name || h.ip}</option>`)}</datalist>
+            </${Field}>
+            <${Field} label="证书（决定是否启用 HTTPS）" hint=${certChoice === CERT_AUTO ? '按域名自动匹配各面板已有证书，无匹配证书的面板将跳过' : certChoice === CERT_NONE ? '不启用 HTTPS，仅 HTTP 访问' : '仅所选证书所在面板启用 HTTPS，其余面板跳过'}>
+              <select value=${certChoice} onChange=${(e: SelectEvent) => setCertChoice(e.currentTarget.value)}>
+                <option value=${CERT_NONE}>不使用证书（仅 HTTP）</option>
+                <option value=${CERT_AUTO}>自动匹配面板已有证书（按域名）</option>
+                ${metas.flatMap((m) => m.certificates.filter((c) => c.hasPem).map((c) => html`<option key=${`${m.conn.profile.id}:${c.id}`} value=${`${m.conn.profile.id}:${c.id}`}>指定证书：${panelLabel(m.conn.profile)} · ${c.primaryDomain} · ${c.expireDate.slice(0, 10)}</option>`))}
+              </select>
+            </${Field}>
+          </div>
+          <div class="row mt">
+            <${Btn} kind="primary" disabled=${!canSubmit} onClick=${() => void run()}>${running ? html`<${Spinner} />` : `在 ${toCreate.length} 台面板创建`}</${Btn}>
+            ${!running && !canSubmit && targets.length > 0 && html`<span class="muted small">${!domainValid || !aliasOk || !proxy ? '请填写有效的域名与目标' : '没有满足条件的面板（检查证书 / 分组，或域名已存在）'}</span>`}
+            ${metaQ.loading && html`<${Spinner} />`}
+          </div>
+          ${results && results.length > 0 && html`<div class="mt small">
+            ${results.map((r, i) => html`<div key=${i}><span class=${r.level === 'ok' ? 'tone-ok' : r.level === 'skip' ? 'tone-warn' : 'tone-bad'}>${r.label}：${r.level === 'ok' ? '成功' : r.level === 'skip' ? '跳过' : '失败'}</span> <span class="muted">${r.message}</span></div>`)}
+          </div>`}
+        </div>`}
+  </${Card}>`;
+}
+
 // ---------- 站点编辑器（反代 / HTTPS / 域名） ----------
 
 interface EditorProps {
@@ -654,7 +793,7 @@ function Editor(props: EditorProps) {
   return html`<${DomainEditor} ...${props} />`;
 }
 
-const editorTitle = (p: EditorProps, label: string): string => `${label} · ${p.editor.site.primaryDomain}（${p.editor.conn.profile.name}）`;
+const editorTitle = (p: EditorProps, label: string): string => `${label} · ${p.editor.site.primaryDomain} · ${panelLabel(p.editor.conn.profile)}`;
 
 const editorActions = (p: EditorProps) => html`<${Btn} size="sm" kind="ghost" onClick=${p.onCancel}>关闭</${Btn}>`;
 
