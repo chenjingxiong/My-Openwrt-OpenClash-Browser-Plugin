@@ -186,7 +186,7 @@ input.mono, select.mono { font-family: ui-monospace, Consolas, monospace; font-s
 .target-list .type { color: var(--muted); font-size: 11px; }
 
 /* ---------- 弹窗 ---------- */
-body.popup { width: 380px; min-height: 420px; background: var(--bg-elev); }
+body.popup { width: 520px; min-height: 420px; background: var(--bg-elev); overflow-wrap: anywhere; }
 body.popup-quick { width: 440px; min-height: 0; }
 .popup-wrap { padding: 12px; display: flex; flex-direction: column; gap: 10px; }
 .popup-head { display: flex; align-items: center; gap: 8px; }

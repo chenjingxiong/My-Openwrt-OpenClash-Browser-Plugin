@@ -88,15 +88,15 @@ function DnsPanel({ ctx }: { ctx: RouterContext }) {
     ${q.error && html`<${ErrorBox} error=${q.error} onRetry=${q.refresh} />`}
     ${uci && !uci.dnsmasq && html`<div class="warn-box">未找到 dnsmasq 配置段（dhcp.@dnsmasq[0]），泛解析不可用。</div>`}
     ${uci?.dnsmasq && Array.isArray(uci.dnsmasq.options.server) && html`<div class="info-box">dnsmasq 当前上游：${(uci.dnsmasq.options.server as string[]).join(', ')}（OpenClash DNS 劫持）。本页记录由 dnsmasq 直接应答，优先于上游。</div>`}
-    <${Card} title="精确解析（A 记录）" subtitle=${uci ? `${uci.domains.length} 条 · 修改后立即提交并重载 dnsmasq${dnsmasqName ? ` · 本地域 ${String(dnsmasqName)}` : ''}` : ''}>
-      <${DataTable} columns=${domainCols} rows=${uci?.domains} rowKey=${(x: DnsDomain) => x.section} empty=${uci ? '还没有 DNS 记录' : '加载中…'} />
-    </${Card}>
     <${Card} title=${draft.section ? '修改 DNS 记录' : '添加 DNS 记录'} actions=${draft.section && html`<${Btn} size="sm" kind="ghost" onClick=${() => setDraft(EMPTY)}>取消编辑</${Btn}>`}>
       <div class="form-grid">
         <${Field} label="域名" hint=${draft.name && !nameValid ? '域名格式无效' : dup ? `已存在记录 ${dup.name} → ${dup.ip}` : ''}><input class="mono" value=${draft.name} placeholder="gitea.uecast.cn" onInput=${(e: InputEvent) => setDraft({ ...draft, name: (e.currentTarget as HTMLInputElement).value })} /></${Field}>
         <${Field} label="IPv4" hint=${draft.ip && !ipValid ? '请输入有效 IPv4' : ''}><input class="mono" value=${draft.ip} placeholder="192.168.9.8" onInput=${(e: InputEvent) => setDraft({ ...draft, ip: (e.currentTarget as HTMLInputElement).value })} /></${Field}>
         <div class="actions"><${Btn} kind="primary" disabled=${!canSave} onClick=${submit}>${busy ? html`<span class="spinner"></span>` : draft.section ? '保存' : '添加'}</${Btn}></div>
       </div>
+    </${Card}>
+    <${Card} title="精确解析（A 记录）" subtitle=${uci ? `${uci.domains.length} 条 · 修改后立即提交并重载 dnsmasq${dnsmasqName ? ` · 本地域 ${String(dnsmasqName)}` : ''}` : ''}>
+      <${DataTable} columns=${domainCols} rows=${uci?.domains} rowKey=${(x: DnsDomain) => x.section} empty=${uci ? '还没有 DNS 记录' : '加载中…'} />
     </${Card}>
     <${Card} title="泛解析（整个域名后缀指向同一 IP）" subtitle=${uci ? `${uci.wildcards.length} 条 · 写入 dhcp.@dnsmasq[0].address` : ''}>
       <${DataTable} columns=${wildCols} rows=${uci?.wildcards} rowKey=${(w: WildcardEntry) => `${w.domain}-${w.ip}`} empty=${uci ? '还没有泛解析' : '加载中…'} />
