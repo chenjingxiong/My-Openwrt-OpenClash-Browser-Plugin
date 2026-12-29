@@ -4,10 +4,12 @@ import { useMemo, useState } from 'preact/hooks';
 import type { ClashClient, ClashConfigs, ClashConnections, ClashProxies, ClashVersion } from '../../lib/clash/client';
 import { resolveChain } from '../../lib/clash/rules';
 import type { RouterContext } from '../../lib/router';
-import { routerDisplayName, type Settings } from '../../lib/settings';
-import { errMsg, fmtBytes, fmtRate, fmtUptime, percent } from '../../lib/util';
+import { hostDisplayName, panelApiKey, routerDisplayName, type Settings } from '../../lib/settings';
+import { connectPanel, type OnePanelClient } from '../../lib/onepanel/client';
+import { deployProxySite, normalizeProxyTarget, pickCertificate, PROXY_NAME_RE, sanitizeAlias, type HttpsPlan } from '../../lib/onepanel/site';
+import { errMsg, fmtBytes, fmtRate, fmtUptime, isIPv4, isValidHostname, isValidMac, percent } from '../../lib/util';
 import type { DashProps } from '../dashboard';
-import { Btn, Card, Dot, ErrorBox, ProgressBar, Sparkline, Stat } from '../components';
+import { Btn, Card, Dot, ErrorBox, Field, ProgressBar, Sparkline, Spinner, Stat, type InputEvent, type SelectEvent } from '../components';
 import { toast, useAsync, useSeries } from '../hooks';
 import { ConnectionsTable } from './Connections';
 
@@ -144,6 +146,8 @@ function RouterOverview({ ctx, settings }: { ctx: RouterContext; settings: Setti
       ${settings.panels.length > 0 && html`<${Stat} label="1Panel 网站" value=${html`<a href="#onepanel">${settings.panels.length} 个面板 →</a>`} sub="反向代理 / HTTPS 证书" />`}
     </div>
 
+    <${AddServer} ctx=${ctx} settings=${settings} />
+
     <div class="grid mt" style="grid-template-columns:repeat(auto-fit,minmax(320px,1fr))">
       <${Card} title="网络质量" subtitle=${wan ? `WAN ${wan.up ? '已连接' : '未连接'} · ${wan.ipv4.join(' / ') || '无 IPv4'}${wan.ipv6.length ? ` · ${wan.ipv6[0]}` : ''}` : 'WAN 状态'}>
         <dl class="kv">
@@ -170,4 +174,201 @@ function RouterOverview({ ctx, settings }: { ctx: RouterContext; settings: Setti
       <${ConnectionsTable} clash=${clash && ctx.clashStatus === 'ok' ? clash : null} limit=${40} />
     </${Card}>
   </div>`;
+}
+
+// ---------- 增加服务器（DHCP 静态绑定 + DNS 精确解析 + 1Panel 反向代理 一站式） ----------
+const CERT_NONE = '';
+const CERT_AUTO = 'auto';
+const HOST_ONLY = (h: string) => h.split(/[:/]/)[0]?.trim().toLowerCase() ?? '';
+
+type StepResult = { label: string; level: 'ok' | 'skip' | 'bad'; message: string };
+type AddPanelMeta = {
+  id: string;
+  label: string;
+  client: OnePanelClient | null;
+  groups: { id: number; isDefault?: boolean }[];
+  certificates: { id: number; hasPem: boolean; primaryDomain: string; domains: string }[];
+  sites: { primaryDomain: string }[];
+  error: string | null;
+};
+
+function AddServer({ ctx, settings }: { ctx: RouterContext; settings: Settings }) {
+  const { api, caps } = ctx;
+  const [name, setName] = useState('');
+  const [ip, setIp] = useState('');
+  const [mac, setMac] = useState('');
+  const [domain, setDomain] = useState('');
+  const [port, setPort] = useState('');
+  const [withDhcp, setWithDhcp] = useState(true);
+  const [withDns, setWithDns] = useState(true);
+  const [withPanel, setWithPanel] = useState(settings.panels.length > 0);
+  const [certChoice, setCertChoice] = useState(CERT_AUTO);
+  const [running, setRunning] = useState(false);
+  const [results, setResults] = useState<StepResult[] | null>(null);
+
+  const panelKey = settings.panels.map((p) => p.id).join('|');
+  const panelQ = useAsync(
+    () =>
+      Promise.all(
+        settings.panels.map(async (p): Promise<AddPanelMeta> => {
+          const label = hostDisplayName(p.name, p.baseUrl);
+          try {
+            const client = await connectPanel(p.baseUrl, await panelApiKey(settings, p));
+            const [groups, certificates, sites] = await Promise.all([client.groups(), client.certificates(), client.listWebsites()]);
+            return { id: p.id, label, client, groups, certificates: certificates.map((c) => ({ id: c.id, hasPem: c.hasPem, primaryDomain: c.primaryDomain, domains: c.domains })), sites, error: null };
+          } catch (e) {
+            return { id: p.id, label, client: null, groups: [], certificates: [], sites: [], error: errMsg(e) };
+          }
+        }),
+      ),
+    [panelKey],
+    { enabled: withPanel && settings.panels.length > 0 },
+  );
+  const metas = panelQ.data ?? [];
+  const metaById = new Map(metas.map((m) => [m.id, m]));
+
+  const ipTrim = ip.trim();
+  const ipValid = isIPv4(ipTrim);
+  const macs = mac.split(/[\s,;]+/).map((m) => m.trim().toLowerCase()).filter(Boolean);
+  const macOk = macs.length > 0 && macs.every(isValidMac);
+  const d = domain.trim().toLowerCase();
+  const domainValid = isValidHostname(d);
+  const portNum = Number(port.trim());
+  const portOk = Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535;
+  const proxy = ipValid && portOk ? normalizeProxyTarget(`${ipTrim}:${portNum}`) : null;
+  const alias = domainValid ? sanitizeAlias(d) : '';
+  const aliasOk = alias !== '' && PROXY_NAME_RE.test(alias);
+  const needDomain = withDns || withPanel;
+  const uciUsable = caps.dhcp && caps.exec;
+  const dupDomain = domainValid ? metas.filter((m) => m.sites.some((w) => HOST_ONLY(w.primaryDomain) === d)) : [];
+  const groupIdFor = (m: AddPanelMeta): number => Number((m.groups.find((g) => g.isDefault) ?? m.groups[0])?.id ?? 0);
+  // HTTPS 自动推断：不选证书仅 HTTP；「自动」按域名匹配各面板已有证书；指定证书则仅该面板启用 HTTPS，其余跳过。
+  const planFor = (m: AddPanelMeta): { plan: HttpsPlan; skip: string | null } => {
+    if (certChoice === CERT_NONE) return { plan: { mode: 'none' }, skip: null };
+    const [pid, cid] = certChoice.split(':');
+    const cert = certChoice === CERT_AUTO ? pickCertificate(m.certificates, d) : pid === m.id ? m.certificates.find((c) => String(c.id) === cid) : undefined;
+    return cert?.hasPem
+      ? { plan: { mode: 'existing', websiteSSLId: cert.id, httpConfig: 'HTTPToHTTPS' }, skip: null }
+      : { plan: { mode: 'none' }, skip: certChoice === CERT_AUTO ? '没有覆盖该域名的证书' : '未指定该面板的证书' };
+  };
+  const stepsOn = [withDhcp && uciUsable, withDns && uciUsable, withPanel && settings.panels.length > 0].filter(Boolean).length;
+  const missing = [
+    !ipValid ? '有效内网 IP' : '',
+    withDhcp && uciUsable && !macOk ? 'MAC 地址' : '',
+    needDomain && (!domainValid || !aliasOk) ? '合法域名' : '',
+    withPanel && settings.panels.length > 0 && !portOk ? '有效 Web 端口' : '',
+  ].filter(Boolean);
+  const canSubmit = !running && stepsOn > 0 && missing.length === 0;
+
+  const run = async () => {
+    if (!canSubmit) return;
+    setRunning(true);
+    setResults([]);
+    const out: StepResult[] = [];
+    let uciChanged = false;
+    if (withDhcp && uciUsable && ipValid && macOk) {
+      try {
+        await api.addHost(name.trim() || null, macs, ipTrim);
+        uciChanged = true;
+        out.push({ label: 'DHCP 静态绑定', level: 'ok', message: `${name.trim() || ipTrim} 固定为 ${ipTrim}` });
+      } catch (e) {
+        out.push({ label: 'DHCP 静态绑定', level: 'bad', message: errMsg(e) });
+      }
+    }
+    if (withDns && uciUsable && domainValid && ipValid) {
+      try {
+        await api.addDomain(d, ipTrim);
+        uciChanged = true;
+        out.push({ label: 'DNS 精确解析', level: 'ok', message: `${d} → ${ipTrim}` });
+      } catch (e) {
+        out.push({ label: 'DNS 精确解析', level: 'bad', message: errMsg(e) });
+      }
+    }
+    if (uciChanged) {
+      try {
+        await api.applyDhcpDns();
+        out.push({ label: 'dnsmasq', level: 'ok', message: '已提交并重载' });
+      } catch (e) {
+        out.push({ label: 'dnsmasq', level: 'bad', message: `重载失败：${errMsg(e)}` });
+      }
+    }
+    if (withPanel) {
+      if (settings.panels.length === 0) {
+        out.push({ label: '1Panel 反向代理', level: 'skip', message: '尚未配置 1Panel 面板，可到「设置」添加' });
+      } else if (domainValid && aliasOk && proxy) {
+        for (const p of settings.panels) {
+          const label = hostDisplayName(p.name, p.baseUrl);
+          const m = metaById.get(p.id);
+          if (!m || m.error || !m.client || groupIdFor(m) === 0) {
+            out.push({ label, level: 'skip', message: m?.error ? `连接失败：${m.error}` : '没有可用的网站分组' });
+            continue;
+          }
+          if (m.sites.some((w) => HOST_ONLY(w.primaryDomain) === d)) {
+            out.push({ label, level: 'skip', message: '已存在该域名的网站' });
+            continue;
+          }
+          const { plan, skip } = planFor(m);
+          if (skip) {
+            out.push({ label, level: 'skip', message: skip });
+            continue;
+          }
+          try {
+            const res = await deployProxySite(m.client, { primaryDomain: d, alias, otherDomains: [], listenPort: 0, proxy, groupId: groupIdFor(m), remark: '', https: plan });
+            out.push({ label, level: 'ok', message: plan.mode === 'existing' ? `已创建并启用 HTTPS：${res.url}` : `已创建（仅 HTTP）：${res.url}` });
+          } catch (e) {
+            out.push({ label, level: 'bad', message: errMsg(e) });
+          }
+        }
+      } else {
+        out.push({ label: '1Panel 反向代理', level: 'skip', message: '域名 / IP / 端口未填写完整' });
+      }
+    }
+    setResults(out);
+    setRunning(false);
+    const okCount = out.filter((r) => r.level === 'ok').length;
+    toast(okCount > 0 ? 'ok' : 'error', okCount > 0 ? `服务器添加完成（${okCount} 步成功）` : '没有成功的步骤，请检查上方结果');
+  };
+
+  const toggle = (set: (v: boolean) => void) => (e: InputEvent) => set((e.currentTarget as HTMLInputElement).checked);
+
+  return html`<${Card} title="增加服务器" subtitle="一次完成内网服务器接入：DHCP 固定 IP、DNS 精确解析、1Panel 反向代理（HTTPS 由所选证书自动推断）">
+    ${!uciUsable && html`<div class="warn-box">此路由器未授予 root 完整 ubus 权限，无法添加 DHCP 静态绑定与 DNS 记录；修复方法见 README「版本兼容」。</div>`}
+    <div class="row mb small">
+      <label><input type="checkbox" checked=${withDhcp} disabled=${running || !uciUsable} onChange=${toggle(setWithDhcp)} /> DHCP 静态绑定（固定 IP）</label>
+      <label><input type="checkbox" checked=${withDns} disabled=${running || !uciUsable} onChange=${toggle(setWithDns)} /> DNS 精确解析</label>
+      <label><input type="checkbox" checked=${withPanel} disabled=${running} onChange=${toggle(setWithPanel)} /> 1Panel 反向代理${settings.panels.length > 0 ? `（${settings.panels.length} 个面板）` : ''}</label>
+    </div>
+    <div class="form-grid">
+      ${withDhcp && uciUsable && html`<${Field} label="服务器名称（可留空）" hint="DHCP 静态绑定备注，也会显示在租约列表">
+        <input class="mono" value=${name} placeholder="nas" onInput=${(e: InputEvent) => setName(e.currentTarget.value)} />
+      </${Field}>`}
+      <${Field} label="内网 IP" hint=${ip && !ipValid ? '请输入有效 IPv4' : 'DHCP 固定 IP 与 DNS 记录的指向'}>
+        <input class="mono" value=${ip} placeholder="192.168.1.100" onInput=${(e: InputEvent) => setIp(e.currentTarget.value)} />
+      </${Field}>
+      ${withDhcp && uciUsable && html`<${Field} label="MAC 地址（多个用逗号分隔）" hint=${mac && !macOk ? 'MAC 格式应为 aa:bb:cc:dd:ee:ff' : '按 MAC 固定分配上面的 IP'}>
+        <input class="mono" value=${mac} placeholder="00:50:56:bf:16:78" onInput=${(e: InputEvent) => setMac(e.currentTarget.value)} />
+      </${Field}>`}
+      ${needDomain && html`<${Field} label="域名（DNS 与反代共用）" hint=${domain && !domainValid ? '需为合法主机名（不能带路径或泛域名）' : dupDomain.length > 0 ? `${dupDomain.map((m) => m.label).join('、')} 已存在该域名，将在这些面板跳过` : '如 nas.example.com，将解析到上面的内网 IP'}>
+        <input class="mono" value=${domain} placeholder="nas.example.com" onInput=${(e: InputEvent) => setDomain(e.currentTarget.value)} />
+      </${Field}>`}
+      ${withPanel && html`<${Field} label="Web 端口（转发目标）" hint=${port && !portOk ? '端口范围 1–65535' : `转发到 ${ipTrim || '内网 IP'}:${port || '端口'}`}>
+        <input class="mono" value=${port} placeholder="5000" onInput=${(e: InputEvent) => setPort(e.currentTarget.value)} />
+      </${Field}>`}
+      ${withPanel && settings.panels.length > 0 && html`<${Field} label="证书（决定是否启用 HTTPS）" hint=${certChoice === CERT_NONE ? '不启用 HTTPS，仅 HTTP 访问' : certChoice === CERT_AUTO ? '按域名自动匹配各面板已有证书，无匹配证书的面板将跳过' : '仅所选证书所在面板启用 HTTPS，其余面板跳过'}>
+        <select value=${certChoice} onChange=${(e: SelectEvent) => setCertChoice(e.currentTarget.value)}>
+          <option value=${CERT_NONE}>不使用证书（仅 HTTP）</option>
+          <option value=${CERT_AUTO}>自动匹配面板已有证书（按域名）</option>
+          ${metas.flatMap((m) => m.certificates.filter((c) => c.hasPem).map((c) => html`<option key=${`${m.id}:${c.id}`} value=${`${m.id}:${c.id}`}>指定证书：${m.label} · ${c.primaryDomain}</option>`))}
+        </select>
+      </${Field}>`}
+    </div>
+    <div class="row mt">
+      <${Btn} kind="primary" disabled=${!canSubmit} onClick=${() => void run()}>${running ? html`<${Spinner} />` : stepsOn > 0 ? `添加（${stepsOn} 步）` : '请至少选择一个步骤'}</${Btn}>
+      ${panelQ.loading && html`<${Spinner} />`}
+      ${!running && !canSubmit && stepsOn > 0 && missing.length > 0 && html`<span class="muted small">还需填写：${missing.join('、')}</span>`}
+    </div>
+    ${results && results.length > 0 && html`<div class="mt small">
+      ${results.map((r, i) => html`<div key=${i}><span class=${r.level === 'ok' ? 'tone-ok' : r.level === 'skip' ? 'tone-warn' : 'tone-bad'}>${r.label}：${r.level === 'ok' ? '成功' : r.level === 'skip' ? '跳过' : '失败'}</span> <span class="muted">${r.message}</span></div>`)}
+    </div>`}
+  </${Card}>`;
 }
