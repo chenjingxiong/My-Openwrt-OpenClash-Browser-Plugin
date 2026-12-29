@@ -1,6 +1,6 @@
 {
   "name": "my-openwrt-openclash-browser-plugin",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "private": true,
   "type": "module",
   "description": "Chrome/Edge 浏览器插件：在浏览器内管理 OpenWrt 路由器的 DHCP、DNS 与 OpenClash 规则，并可视化总览内网状态",
