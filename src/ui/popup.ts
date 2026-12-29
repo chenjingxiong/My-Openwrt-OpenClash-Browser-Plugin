@@ -42,6 +42,11 @@ export function Popup({ host: forcedHost }: PopupProps) {
       <h1><img src="icons/icon-32.png" alt="" />OpenWrt 助手</h1>
       <span class="muted small">v${APP_VERSION}</span>
     </div>
+    <div class="popup-footer">
+      <${Btn} size="sm" kind="ghost" onClick=${() => openDashboard('#overview')}>打开内网总览</${Btn}>
+      <${Btn} size="sm" kind="ghost" onClick=${() => openDashboard('#onepanel')}>1Panel 网站</${Btn}>
+      <${Btn} size="sm" kind="ghost" onClick=${() => openDashboard('#settings')}>设置</${Btn}>
+    </div>
     ${!forcedHost && settings && tabUrl && html`<${OnePanelDiscoverCard} tabUrl=${tabUrl} settings=${settings} update=${update} onOpenOnePanel=${() => openDashboard('#onepanel')} />`}
     ${settings && settings.routers.length > 0 && html`<div class="row">
       <select class="grow" value=${profile?.id ?? ''} onChange=${(e: SelectEvent) => onSelect(e.currentTarget.value)}>
@@ -57,11 +62,6 @@ export function Popup({ host: forcedHost }: PopupProps) {
       <h4>当前站点</h4>
       ${host ? html`<div class="mono">${host}</div>` : html`<div class="muted small">${tabHost === null ? '检测中…' : '当前页面不是 http/https 站点，可在下方手动输入'}</div>`}
       ${ctx && html`<${QuickRule} ctx=${ctx} settings=${settings!} host=${host} lockHost=${Boolean(forcedHost)} compact />`}
-    </div>
-    <div class="popup-footer">
-      <${Btn} size="sm" kind="ghost" onClick=${() => openDashboard('#overview')}>打开内网总览</${Btn}>
-      <${Btn} size="sm" kind="ghost" onClick=${() => openDashboard('#onepanel')}>1Panel 网站</${Btn}>
-      <${Btn} size="sm" kind="ghost" onClick=${() => openDashboard('#settings')}>设置</${Btn}>
     </div>
     <${ToastHost} />
   </div>`;
