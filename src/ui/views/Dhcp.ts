@@ -84,9 +84,6 @@ function DhcpPanel({ ctx }: { ctx: RouterContext }) {
 
   return html`<div>
     ${q.error && html`<${ErrorBox} error=${q.error} onRetry=${q.refresh} />`}
-    <${Card} title="静态绑定（DHCP 固定 IP）" subtitle=${d ? `${d.uci.hosts.length} 条 · 修改后立即提交并重载 dnsmasq / odhcpd` : ''}>
-      <${DataTable} columns=${hostCols} rows=${d?.uci.hosts} rowKey=${(h: DhcpHost) => h.section} empty=${d ? '还没有静态绑定' : '加载中…'} />
-    </${Card}>
     <${Card} title=${draft.section ? '修改静态绑定' : '添加静态绑定'} actions=${draft.section && html`<${Btn} size="sm" kind="ghost" onClick=${() => setDraft(EMPTY)}>取消编辑</${Btn}>`}>
       <div class="form-grid">
         <${Field} label="主机名（可选）" hint="客户端获取租约后可用作 DNS 名"><input value=${draft.name} placeholder="esxi-1" onInput=${(e: InputEvent) => setDraft({ ...draft, name: (e.currentTarget as HTMLInputElement).value })} /></${Field}>
@@ -98,6 +95,10 @@ function DhcpPanel({ ctx }: { ctx: RouterContext }) {
     <${Card} title="当前租约" subtitle=${d ? `${d.leases.length} 条 · 在线状态来自 ARP 表` : ''}>
       <${DataTable} columns=${leaseCols} rows=${d?.leases} rowKey=${(l: Lease) => `${l.mac}-${l.ip}`} compact empty=${d ? '当前没有 DHCP 租约' : '加载中…'} />
     </${Card}>
+    <${Card} title="静态绑定（DHCP 固定 IP）" subtitle=${d ? `${d.uci.hosts.length} 条 · 修改后立即提交并重载 dnsmasq / odhcpd` : ''}>
+      <${DataTable} columns=${hostCols} rows=${d?.uci.hosts} rowKey=${(h: DhcpHost) => h.section} empty=${d ? '还没有静态绑定' : '加载中…'} />
+    </${Card}>
     <div class="muted small">每 30 秒自动刷新</div>
   </div>`;
 }
+
