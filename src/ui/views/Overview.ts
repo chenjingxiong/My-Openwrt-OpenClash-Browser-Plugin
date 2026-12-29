@@ -141,6 +141,7 @@ function RouterOverview({ ctx, settings }: { ctx: RouterContext; settings: Setti
       <${Stat} label="系统连接跟踪" value=${d?.ct?.at(-1) ?? '-'} sub=${d?.ct && d.ct.length > 1 ? html`<${Sparkline} values=${d.ct} height=${28} />` : ''} />
       <${Stat} label="DHCP 租约" value=${d ? `${d.leases.length}` : '-'} sub=${html`<a href="#dhcp">静态绑定 →</a>`} />
       <${Stat} label="DNS 记录" value=${html`<a href="#dns">查看 →</a>`} sub=${html`<a href="#clash">OpenClash 规则 →</a>`} />
+      ${settings.panels.length > 0 && html`<${Stat} label="1Panel 网站" value=${html`<a href="#onepanel">${settings.panels.length} 个面板 →</a>`} sub="反向代理 / HTTPS 证书" />`}
     </div>
 
     <div class="grid mt" style="grid-template-columns:repeat(auto-fit,minmax(320px,1fr))">

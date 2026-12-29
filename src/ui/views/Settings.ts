@@ -1,9 +1,10 @@
-// 设置：路由器列表（增删改、连接测试）、miaomiaowuX、偏好。
+// 设置：路由器列表（增删改、连接测试）、miaomiaowuX、1Panel 面板、页面路由浮窗、偏好。
 import { html } from 'htm/preact';
 import { useState } from 'preact/hooks';
 import { MiaoClient, ping } from '../../lib/miao/client';
+import { connectPanel } from '../../lib/onepanel/client';
 import { connectRouter } from '../../lib/router';
-import { miaoToken, normalizeBaseUrl, normalizeOverlayPrefs, DEFAULT_OVERLAY, withRouter, withoutRouter, type OverlayIcon, type OverlayPrefs, type RouterProfile, type RuleMode, type Settings, type Theme } from '../../lib/settings';
+import { hostDisplayName, miaoToken, normalizeBaseUrl, normalizeOverlayPrefs, DEFAULT_OVERLAY, withRouter, withoutRouter, panelApiKey, withPanel, withoutPanel, type OnePanelProfile, type OverlayIcon, type OverlayPrefs, type RouterProfile, type RuleMode, type Settings, type Theme } from '../../lib/settings';
 import { OVERLAY_ICON_OPTIONS, overlayIconLabel, overlayIconSvg } from '../../lib/overlayProtocol';
 import { MANAGED_RULE_NAME_DEFAULT } from '../../lib/miao/managedRule';
 import { decryptText, encryptText } from '../../lib/crypto';
@@ -31,9 +32,10 @@ export function SettingsView({ dash }: { dash: DashProps }) {
   return html`<div>
     <${RoutersSection} dash=${dash} />
     <${MiaoSection} dash=${dash} />
+    <${PanelsSection} dash=${dash} />
     <${OverlaySection} dash=${dash} />
     <${PrefsSection} dash=${dash} />
-    <${Card} title="关于"><div class="kv"><dt>版本</dt><dd>v${APP_VERSION}</dd><dt>项目</dt><dd><a href="https://github.com/chenjingxiong/My-Openwrt-OpenClash-Browser-Plugin" target="_blank" rel="noreferrer">My-Openwrt-OpenClash-Browser-Plugin</a></dd><dt>权限说明</dt><dd>路由器与订阅服务器的凭据以 AES-GCM 密文保存在插件本地存储，密钥与密文同存，用于防止明文泄露。</dd></div></${Card}>
+    <${Card} title="关于"><div class="kv"><dt>版本</dt><dd>v${APP_VERSION}</dd><dt>项目</dt><dd><a href="https://github.com/chenjingxiong/My-Openwrt-OpenClash-Browser-Plugin" target="_blank" rel="noreferrer">My-Openwrt-OpenClash-Browser-Plugin</a></dd><dt>权限说明</dt><dd>路由器、订阅服务器与 1Panel 面板的凭据以 AES-GCM 密文保存在插件本地存储，密钥与密文同存，用于防止明文泄露。</dd></div></${Card}>
   </div>`;
 }
 
@@ -187,6 +189,84 @@ function MiaoSection({ dash }: { dash: DashProps }) {
         ${msg && html`<span class=${`small ${msg.ok ? 'tone-ok' : 'tone-bad'}`}>${msg.text}</span>`}
       </div>
     </div>
+  </${Card}>`;
+}
+
+interface PanelForm {
+  id: string | null;
+  name: string;
+  baseUrl: string;
+  apiKey: string;
+}
+
+const EMPTY_PANEL: PanelForm = { id: null, name: '', baseUrl: '', apiKey: '' };
+
+function PanelsSection({ dash }: { dash: DashProps }) {
+  const [form, setForm] = useState<PanelForm | null>(null);
+  const [test, setTest] = useState<{ ok: boolean; text: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const panels = dash.settings.panels;
+  const startEdit = async (p: OnePanelProfile) => {
+    setTest(null);
+    setForm({ id: p.id, name: p.name, baseUrl: p.baseUrl, apiKey: await panelApiKey(dash.settings, p) });
+  };
+  const save = async (): Promise<Settings> => {
+    if (!form) return dash.settings;
+    if (!form.baseUrl.trim()) {
+      toast('error', '请填写面板地址');
+      return dash.settings;
+    }
+    if (!form.id && !form.apiKey.trim()) {
+      toast('error', '请填写 API Key');
+      return dash.settings;
+    }
+    const name = form.name.trim() || `1Panel ${panels.length + 1}`;
+    return dash.update((s) => withPanel(s, { id: form.id, name, baseUrl: form.baseUrl, apiKey: form.apiKey.trim() }));
+  };
+  const runTest = async () => {
+    if (!form) return;
+    setBusy(true);
+    setTest({ ok: true, text: '连接中…' });
+    try {
+      const existing = form.id ? panels.find((p) => p.id === form.id) : undefined;
+      const key = form.apiKey.trim() || (existing ? await panelApiKey(dash.settings, existing) : '');
+      const client = await connectPanel(form.baseUrl, key);
+      const [total, groups, certs] = await Promise.all([client.ping(), client.groups(), client.certificates()]);
+      setTest({ ok: true, text: `连接成功：/api/${client.version} · ${total} 个网站 · ${groups.length} 个分组 · ${certs.length} 张证书` });
+    } catch (e) {
+      setTest({ ok: false, text: errMsg(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+  const cols: Column<OnePanelProfile>[] = [
+    { title: '名称', render: (p) => html`<strong>${p.name}</strong>` },
+    { title: '面板地址', render: (p) => html`<a class="mono small" href=${p.baseUrl} target="_blank" rel="noreferrer">${hostDisplayName('', p.baseUrl)}</a>` },
+    {
+      title: '',
+      render: (p) => html`<div class="cell-actions">
+        <${Btn} size="sm" kind="ghost" onClick=${() => void startEdit(p)}>编辑</${Btn}>
+        <${Btn} size="sm" kind="danger" onClick=${() => void (confirm(`移除 1Panel「${p.name}」？（只删除插件中的连接信息，不影响面板上的网站）`) ? dash.update((s) => withoutPanel(s, p.id)).then(() => toast('ok', '已移除')) : void 0)}>移除</${Btn}>
+      </div>`,
+    },
+  ];
+  const set = (patch: Partial<PanelForm>) => setForm((f) => (f ? { ...f, ...patch } : f));
+  return html`<${Card} title="1Panel 面板" subtitle="管理面板上的网站（反向代理 / HTTPS 证书）。需在面板「设置 → API」开启接口、把本机出口 IP 加入白名单，并使用 API Key" actions=${html`<${Btn} kind="primary" onClick=${() => { setTest(null); setForm(EMPTY_PANEL); }}>添加 1Panel</${Btn}>`}>
+    <${DataTable} columns=${cols} rows=${panels} rowKey=${(p: OnePanelProfile) => p.id} empty=${'还没有 1Panel 面板'} />
+    ${form && html`<div class="mt">
+      <h4>${form.id ? '编辑 1Panel' : '添加 1Panel'}</h4>
+      <div class="form-grid mt">
+        <${Field} label="名称" hint="留空自动编号，如 1Panel 1"><input value=${form.name} placeholder="家里 N305 / 公网 1Panel" onInput=${(e: InputEvent) => set({ name: e.currentTarget.value })} /></${Field}>
+        <${Field} label="面板地址（含端口与协议）"><input class="mono" value=${form.baseUrl} placeholder="http://192.168.1.10:10086 或 https://1panel.example.com" onInput=${(e: InputEvent) => set({ baseUrl: e.currentTarget.value })} /></${Field}>
+        <${Field} label="API Key" hint=${form.id ? '留空保持原 Key；位于面板「设置 → API」' : '必填；位于面板「设置 → API」'}><input type="password" class="mono" value=${form.apiKey} autocomplete="off" onInput=${(e: InputEvent) => set({ apiKey: e.currentTarget.value })} /></${Field}>
+      </div>
+      <div class="row mt">
+        <${Btn} kind="primary" disabled=${busy} onClick=${() => void save().then(() => { toast('ok', '1Panel 已保存'); setForm(null); }, (e) => toast('error', `保存失败：${errMsg(e)}`))}>保存</${Btn}>
+        <${Btn} disabled=${busy} onClick=${runTest}>${busy ? html`<${Spinner} />` : '测试连接'}</${Btn}>
+        <${Btn} kind="ghost" onClick=${() => setForm(null)}>取消</${Btn}>
+        ${test && html`<span class=${`small ${test.ok ? '' : 'tone-bad'}`}>${test.text}</span>`}
+      </div>
+    </div>`}
   </${Card}>`;
 }
 

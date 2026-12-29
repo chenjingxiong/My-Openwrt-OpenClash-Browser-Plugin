@@ -14,6 +14,7 @@ const pkg = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8'));
 const GENERIC_DEFAULTS = {
   routers: [{ name: '路由器 1', host: 'http://192.168.1.1', username: 'root', password: 'password' }],
   miaomiaowuX: { baseUrl: '', apiToken: '' },
+  onePanel: [],
 };
 
 function normalizeHost(host) {
@@ -41,6 +42,12 @@ async function loadDefaults() {
     return { name: String(r.name || `路由器 ${i + 1}`), host: normalizeHost(r.host), username: r.username, password: r.password };
   });
   const m = local.miaomiaowuX || {};
+  // onePanel 为可选数组：[{ name, baseUrl, apiKey }]
+  const panels = (Array.isArray(local.onePanel) ? local.onePanel : []).map((p, i) => {
+    if (typeof p.baseUrl !== 'string' || !p.baseUrl) throw new Error(`local.config.json: onePanel[${i}].baseUrl 缺失`);
+    if (typeof p.apiKey !== 'string' || !p.apiKey) throw new Error(`local.config.json: onePanel[${i}].apiKey 缺失`);
+    return { name: String(p.name || `1Panel ${i + 1}`), baseUrl: normalizeHost(p.baseUrl), apiKey: p.apiKey };
+  });
   return {
     source: 'local',
     value: {
@@ -49,13 +56,14 @@ async function loadDefaults() {
         baseUrl: m.baseUrl ? normalizeHost(m.baseUrl) : '',
         apiToken: typeof m.apiToken === 'string' ? m.apiToken : '',
       },
+      onePanel: panels,
     },
   };
 }
 
 const defaults = await loadDefaults();
 const buildTime = new Date().toISOString();
-console.log(`defaults: ${defaults.source === 'local' ? 'local.config.json' : 'generic (192.168.1.1)'} — ${defaults.value.routers.length} router(s), miaomiaowuX ${defaults.value.miaomiaowuX.baseUrl ? 'configured' : 'empty'}`);
+console.log(`defaults: ${defaults.source === 'local' ? 'local.config.json' : 'generic (192.168.1.1)'} — ${defaults.value.routers.length} router(s), miaomiaowuX ${defaults.value.miaomiaowuX.baseUrl ? 'configured' : 'empty'}, ${defaults.value.onePanel.length} 1Panel instance(s)`);
 
 await rm(dist, { recursive: true, force: true });
 await mkdir(dist, { recursive: true });

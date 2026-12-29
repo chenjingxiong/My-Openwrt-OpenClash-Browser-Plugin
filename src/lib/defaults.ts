@@ -2,11 +2,13 @@
 export interface BuildDefaults {
   routers: { name: string; host: string; username: string; password: string }[];
   miaomiaowuX: { baseUrl: string; apiToken: string };
+  onePanel: { name: string; baseUrl: string; apiKey: string }[];
 }
 
 export const GENERIC_DEFAULTS: BuildDefaults = {
   routers: [{ name: '路由器 1', host: 'http://192.168.1.1', username: 'root', password: 'password' }],
   miaomiaowuX: { baseUrl: '', apiToken: '' },
+  onePanel: [],
 };
 
 declare const __BUILD_DEFAULTS__: BuildDefaults | undefined;

@@ -43,6 +43,14 @@ export interface MiaoSettings {
   managedRuleName: string;
 }
 
+/** 一台 1Panel 面板：地址 + API Key（密文）。接口版本（v1/v2）在连接时自动识别。 */
+export interface OnePanelProfile {
+  id: string;
+  name: string;
+  baseUrl: string;
+  apiKeyEnc: string;
+}
+
 export interface Prefs {
   theme: Theme;
   /** 总览自动刷新间隔（秒），0 = 关闭 */
@@ -56,6 +64,8 @@ export interface Settings {
   routers: RouterProfile[];
   activeRouterId: string | null;
   miao: MiaoSettings;
+  /** 1Panel 面板列表（可为空；旧版本已保存的设置会自动补全为空数组） */
+  panels: OnePanelProfile[];
   prefs: Prefs;
 }
 
@@ -107,6 +117,7 @@ function normalizeSettings(raw: Settings): Settings {
   const p = isRecord(raw.prefs) ? (raw.prefs as Partial<Prefs>) : {};
   return {
     ...raw,
+    panels: Array.isArray(raw.panels) ? raw.panels.filter((x) => isRecord(x) && typeof x.id === 'string' && typeof x.apiKeyEnc === 'string') : [],
     prefs: {
       theme: p.theme === 'dark' || p.theme === 'light' || p.theme === 'auto' ? p.theme : DEFAULT_PREFS.theme,
       refreshInterval: typeof p.refreshInterval === 'number' ? p.refreshInterval : DEFAULT_PREFS.refreshInterval,
@@ -152,8 +163,12 @@ async function seedSettings(): Promise<Settings> {
       apiTokenEnc: BUILD_DEFAULTS.miaomiaowuX.apiToken ? await encryptText(BUILD_DEFAULTS.miaomiaowuX.apiToken, key) : '',
       managedRuleName: MANAGED_RULE_NAME_DEFAULT,
     },
+    panels: [],
     prefs: { ...DEFAULT_PREFS, overlay: { ...DEFAULT_OVERLAY } },
   };
+  for (const p of BUILD_DEFAULTS.onePanel) {
+    s.panels.push(await makePanel(p.name, p.baseUrl, p.apiKey, key));
+  }
   await saveSettings(s);
   return s;
 }
@@ -163,8 +178,18 @@ export async function loadSettings(): Promise<Settings> {
   if (cache) return cache;
   const got = await chrome.storage.local.get(STORAGE_KEY);
   const raw: unknown = got[STORAGE_KEY];
-  cache = isSettings(raw) ? normalizeSettings(raw) : await seedSettings();
-  return cache;
+  if (!isSettings(raw)) {
+    cache = await seedSettings();
+    return cache;
+  }
+  const s = normalizeSettings(raw);
+  // 旧版本保存的设置没有 panels 字段：用构建时注入的 1Panel 默认配置（本地私密或空）补全一次
+  if (!('panels' in raw)) {
+    for (const p of BUILD_DEFAULTS.onePanel) s.panels.push(await makePanel(p.name, p.baseUrl, p.apiKey, s.key));
+    await saveSettings(s);
+  }
+  cache = s;
+  return s;
 }
 
 export async function saveSettings(s: Settings): Promise<void> {
@@ -212,10 +237,48 @@ export function activeRouter(s: Settings): RouterProfile | undefined {
 
 /** 展示用路由器名称：附上配置的地址（主机/端口）以便区分同名或同类路由器。 */
 export function routerDisplayName(profile: Pick<RouterProfile, 'name' | 'baseUrl'>): string {
-  const host = profile.baseUrl.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
-  if (!host) return profile.name;
-  if (profile.name.includes(host)) return profile.name;
-  return `${profile.name} (${host})`;
+  return hostDisplayName(profile.name, profile.baseUrl);
+}
+
+/** 名称后附带主机地址；名称中已包含该地址时不重复。 */
+export function hostDisplayName(name: string, baseUrl: string): string {
+  const host = baseUrl.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+  if (!host || !name) return name || host;
+  if (name.includes(host)) return name;
+  return `${name} (${host})`;
+}
+
+// ---------- 1Panel 面板 ----------
+
+export async function makePanel(name: string, baseUrl: string, apiKey: string, key: JsonWebKey): Promise<OnePanelProfile> {
+  return {
+    id: randomId(),
+    name: name.trim() || baseUrl,
+    baseUrl: normalizeBaseUrl(baseUrl),
+    apiKeyEnc: await encryptText(apiKey, key),
+  };
+}
+
+/** 新增或更新 1Panel 面板；apiKey 为空表示沿用已保存的 Key。返回新的 Settings（未保存）。 */
+export async function withPanel(s: Settings, input: { id: string | null; name: string; baseUrl: string; apiKey: string }): Promise<Settings> {
+  const baseUrl = normalizeBaseUrl(input.baseUrl);
+  const existing = input.id ? s.panels.find((p) => p.id === input.id) : undefined;
+  const profile: OnePanelProfile = {
+    id: existing?.id ?? randomId(),
+    name: input.name.trim() || baseUrl,
+    baseUrl,
+    apiKeyEnc: input.apiKey ? await encryptText(input.apiKey, s.key) : (existing?.apiKeyEnc ?? (await encryptText('', s.key))),
+  };
+  const panels = existing ? s.panels.map((p) => (p.id === profile.id ? profile : p)) : [...s.panels, profile];
+  return { ...s, panels };
+}
+
+export function withoutPanel(s: Settings, id: string): Settings {
+  return { ...s, panels: s.panels.filter((p) => p.id !== id) };
+}
+
+export async function panelApiKey(s: Settings, profile: OnePanelProfile): Promise<string> {
+  return profile.apiKeyEnc ? decryptText(profile.apiKeyEnc, s.key) : '';
 }
 
 export async function miaoToken(s: Settings): Promise<string> {

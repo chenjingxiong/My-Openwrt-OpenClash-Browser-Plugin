@@ -212,3 +212,13 @@ body.popup-quick { width: 440px; min-height: 0; }
 .color-input { width: 36px; height: 28px; padding: 2px; border-radius: 6px; cursor: pointer; }
 .swatch { width: 18px; height: 18px; border-radius: 999px; border: 2px solid transparent; padding: 0; cursor: pointer; box-shadow: 0 0 0 1px rgba(15, 23, 42, 0.15); }
 .swatch.active { border-color: var(--bg-elev); box-shadow: 0 0 0 2px var(--accent); }
+
+/* ---------- 1Panel 网站 ---------- */
+.panel-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 10px; }
+.panel-item { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.panel-item.off { border-color: color-mix(in srgb, var(--warn) 55%, transparent); }
+.section-title { font-size: 12px; font-weight: 600; color: var(--muted); margin: 14px 0 8px; letter-spacing: 0.02em; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.chip { font: inherit; font-size: 12px; padding: 2px 9px; border-radius: 999px; border: 1px solid var(--border); background: var(--bg-elev); color: var(--text); cursor: pointer; white-space: nowrap; }
+.chip:hover, .chip.active { border-color: var(--accent); color: var(--accent); }
+textarea.cert { min-height: 110px; }

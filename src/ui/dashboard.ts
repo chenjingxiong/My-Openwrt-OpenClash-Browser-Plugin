@@ -11,9 +11,10 @@ import { Overview } from './views/Overview';
 import { DhcpView } from './views/Dhcp';
 import { DnsView } from './views/Dns';
 import { ClashView } from './views/Clash';
+import { OnePanelView } from './views/OnePanel';
 import { SettingsView } from './views/Settings';
 
-export type View = 'overview' | 'dhcp' | 'dns' | 'clash' | 'settings';
+export type View = 'overview' | 'dhcp' | 'dns' | 'clash' | 'onepanel' | 'settings';
 
 export interface RouterState {
   profile: Settings['routers'][number];
@@ -37,6 +38,7 @@ const NAV: { id: View; label: string; ico: string }[] = [
   { id: 'dhcp', label: 'DHCP 静态绑定', ico: '⇄' },
   { id: 'dns', label: 'DNS 解析', ico: '⊞' },
   { id: 'clash', label: 'OpenClash', ico: '⚑' },
+  { id: 'onepanel', label: '1Panel 网站', ico: '▤' },
   { id: 'settings', label: '设置', ico: '⚙' },
 ];
 
@@ -115,8 +117,9 @@ export function Dashboard() {
       ${view === 'dhcp' && selected && html`<${DhcpView} ctx=${selected.ctx} error=${selected.error} settings=${settings} />`}
       ${view === 'dns' && selected && html`<${DnsView} ctx=${selected.ctx} error=${selected.error} settings=${settings} />`}
       ${view === 'clash' && selected && html`<${ClashView} ctx=${selected.ctx} error=${selected.error} settings=${settings} reloadRouter=${viewProps.dash.reload} />`}
+      ${view === 'onepanel' && html`<${OnePanelView} dash=${viewProps.dash} />`}
       ${view === 'settings' && html`<${SettingsView} dash=${viewProps.dash} />`}
-      ${view !== 'overview' && view !== 'settings' && !selected && html`<div class="info-box">请先在右上角选择一台路由器，或在「设置」中添加。</div>`}
+      ${view !== 'overview' && view !== 'settings' && view !== 'onepanel' && !selected && html`<div class="info-box">请先在右上角选择一台路由器，或在「设置」中添加。</div>`}
     </main>
     <${ToastHost} />
   </div>`;
