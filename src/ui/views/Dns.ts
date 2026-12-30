@@ -1,27 +1,36 @@
 // DNS：精确解析（uci dhcp.domain）与泛解析（dnsmasq address 列表），改动后提交并重载 dnsmasq。
 import { html } from 'htm/preact';
-import { useState } from 'preact/hooks';
-import type { DnsDomain, WildcardEntry } from '../../lib/openwrt/api';
+import { useEffect, useState } from 'preact/hooks';
+import { copyDnsDomain, copyDnsWildcard, type ConflictPolicy } from '../../lib/copy';
+import type { DnsDomain, OpenWrtApi, WildcardEntry } from '../../lib/openwrt/api';
 import type { RouterContext } from '../../lib/router';
 import { errMsg, isIPv4, isValidHostname } from '../../lib/util';
+import type { RouterState } from '../dashboard';
 import { Btn, Card, DataTable, ErrorBox, Field, type Column, type InputEvent } from '../components';
+import { RouterCopyCard } from '../copy';
 import { toast, useAsync } from '../hooks';
 
 type DomainDraft = { section: string | null; name: string; ip: string };
+type CopyDnsItem =
+  | { kind: 'domain'; key: string; name: string; ip: string }
+  | { kind: 'wildcard'; key: string; domain: string; ip: string };
 const EMPTY: DomainDraft = { section: null, name: '', ip: '' };
 
-export function DnsView({ ctx, error }: { ctx: RouterContext | null; error: string | null }) {
+export function DnsView({ ctx, error, routers = [] }: { ctx: RouterContext | null; error: string | null; routers?: RouterState[] }) {
   if (!ctx) return html`<${ErrorBox} error=${error ?? '路由器未连接'} />`;
   if (!ctx.caps.dhcp || !ctx.caps.exec) return html`<div class="warn-box">此路由器未授予 root 完整 ubus 权限，无法管理 DNS 记录。修复方法见 README「版本兼容」。</div>`;
-  return html`<${DnsPanel} ctx=${ctx} />`;
+  return html`<${DnsPanel} ctx=${ctx} routers=${routers} />`;
 }
 
-function DnsPanel({ ctx }: { ctx: RouterContext }) {
+function DnsPanel({ ctx, routers }: { ctx: RouterContext; routers: RouterState[] }) {
   const { api } = ctx;
   const [draft, setDraft] = useState<DomainDraft>(EMPTY);
   const [wild, setWild] = useState({ domain: '', ip: '' });
+  const [copyItem, setCopyItem] = useState<CopyDnsItem | null>(null);
   const [busy, setBusy] = useState(false);
   const [resolve, setResolve] = useState<Record<string, string | null>>({});
+  const otherRouters = routers.filter((r) => r.profile.id !== ctx.profile.id);
+  useEffect(() => setCopyItem(null), [ctx.profile.id]);
   const q = useAsync(() => api.dhcpUci(), [ctx], { interval: 30 });
   const uci = q.data;
   const dnsmasqName = uci?.dnsmasq?.options.domain;
@@ -73,6 +82,7 @@ function DnsPanel({ ctx }: { ctx: RouterContext }) {
       title: '',
       render: (x) => html`<div class="cell-actions">
         <${Btn} size="sm" kind="ghost" onClick=${() => setDraft({ section: x.section, name: x.name, ip: x.ip })}>编辑</${Btn}>
+        <${Btn} size="sm" kind="ghost" onClick=${() => setCopyItem({ kind: 'domain', key: `domain:${x.section}`, name: x.name, ip: x.ip })}>复制到…</${Btn}>
         <${Btn} size="sm" kind="danger" disabled=${busy} onClick=${() => void (confirm(`删除 ${x.name} → ${x.ip}？`) ? run('删除 DNS 记录', async () => { await api.deleteDomain(x.section); await api.applyDhcpDns(); }) : void 0)}>删除</${Btn}>
       </div>`,
     },
@@ -81,7 +91,13 @@ function DnsPanel({ ctx }: { ctx: RouterContext }) {
     { title: '域名（含全部子域）', render: (w) => html`<span class="mono">*.${w.domain}</span>` },
     { title: 'IP', render: (w) => html`<span class="mono">${w.ip}</span>` },
     { title: 'uci 写法', render: (w) => html`<span class="mono small muted">address=/${w.domain}/${w.ip}</span>` },
-    { title: '', render: (w) => html`<div class="cell-actions"><${Btn} size="sm" kind="danger" disabled=${busy} onClick=${() => void (confirm(`删除泛解析 *.${w.domain} → ${w.ip}？`) ? run('删除泛解析', async () => { await api.removeWildcard(w.domain, w.ip); await api.applyDhcpDns(); }) : void 0)}>删除</${Btn}></div>` },
+    {
+      title: '',
+      render: (w) => html`<div class="cell-actions">
+        <${Btn} size="sm" kind="ghost" onClick=${() => setCopyItem({ kind: 'wildcard', key: `wild:${w.domain}:${w.ip}`, domain: w.domain, ip: w.ip })}>复制到…</${Btn}>
+        <${Btn} size="sm" kind="danger" disabled=${busy} onClick=${() => void (confirm(`删除泛解析 *.${w.domain} → ${w.ip}？`) ? run('删除泛解析', async () => { await api.removeWildcard(w.domain, w.ip); await api.applyDhcpDns(); }) : void 0)}>删除</${Btn}>
+      </div>`,
+    },
   ];
 
   return html`<div>
@@ -95,6 +111,13 @@ function DnsPanel({ ctx }: { ctx: RouterContext }) {
         <div class="actions"><${Btn} kind="primary" disabled=${!canSave} onClick=${submit}>${busy ? html`<span class="spinner"></span>` : draft.section ? '保存' : '添加'}</${Btn}></div>
       </div>
     </${Card}>
+    ${copyItem && html`<${RouterCopyCard}
+      key=${copyItem.key}
+      title=${copyItem.kind === 'domain' ? `复制 DNS 精确解析：${copyItem.name} → ${copyItem.ip}` : `复制 DNS 泛解析：*.${copyItem.domain} → ${copyItem.ip}`}
+      targets=${otherRouters}
+      onExecute=${(targetApi: OpenWrtApi, policy: ConflictPolicy) => (copyItem.kind === 'domain' ? copyDnsDomain(targetApi, copyItem, policy) : copyDnsWildcard(targetApi, copyItem, policy))}
+      onClose=${() => setCopyItem(null)}
+    />`}
     <${Card} title="精确解析（A 记录）" subtitle=${uci ? `${uci.domains.length} 条 · 修改后立即提交并重载 dnsmasq${dnsmasqName ? ` · 本地域 ${String(dnsmasqName)}` : ''}` : ''}>
       <${DataTable} columns=${domainCols} rows=${uci?.domains} rowKey=${(x: DnsDomain) => x.section} empty=${uci ? '还没有 DNS 记录' : '加载中…'} />
     </${Card}>

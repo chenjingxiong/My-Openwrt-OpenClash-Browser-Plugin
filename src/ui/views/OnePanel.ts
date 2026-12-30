@@ -2,6 +2,7 @@
 import { html } from 'htm/preact';
 import type { TargetedEvent } from 'preact';
 import { useCallback, useEffect, useMemo, useState } from 'preact/hooks';
+import { copyPanelDomain, copyPanelWebsite, type CopyOutcome } from '../../lib/copy';
 import type { Lease } from '../../lib/openwrt/api';
 import { connectPanel, type OnePanelClient, type PanelCertificate, type PanelDomain, type PanelGroup, type PanelProxy, type PanelWebsite } from '../../lib/onepanel/client';
 import {
@@ -113,6 +114,7 @@ export function OnePanelView({ dash }: { dash: DashProps }) {
   const [picked, setPicked] = useState<string[] | null>(null);
   const [showCreate, setShowCreate] = useState(false);
   const [editor, setEditor] = useState<EditorState | null>(null);
+  const [copySite, setCopySite] = useState<SiteRow | null>(null);
   const [query, setQuery] = useState('');
   const [typeFilter, setTypeFilter] = useState('');
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -216,9 +218,10 @@ export function OnePanelView({ dash }: { dash: DashProps }) {
     {
       title: '',
       render: ({ conn, site }) => html`<div class="cell-actions">
-        <${Btn} size="sm" kind="ghost" onClick=${() => setEditor({ kind: 'proxy', conn, site })}>反代</${Btn}>
-        <${Btn} size="sm" kind="ghost" onClick=${() => setEditor({ kind: 'https', conn, site })}>HTTPS</${Btn}>
-        <${Btn} size="sm" kind="ghost" onClick=${() => setEditor({ kind: 'domain', conn, site })}>域名</${Btn}>
+        <${Btn} size="sm" kind="ghost" onClick=${() => { setCopySite(null); setEditor({ kind: 'proxy', conn, site }); }}>反代</${Btn}>
+        <${Btn} size="sm" kind="ghost" onClick=${() => { setCopySite(null); setEditor({ kind: 'https', conn, site }); }}>HTTPS</${Btn}>
+        <${Btn} size="sm" kind="ghost" onClick=${() => { setCopySite(null); setEditor({ kind: 'domain', conn, site }); }}>域名</${Btn}>
+        <${Btn} size="sm" kind="ghost" disabled=${site.type !== PROXY_TYPE} title=${site.type !== PROXY_TYPE ? '仅反向代理站点支持直接复制，可在「域名」中复制域名' : '复制到其他 1Panel 面板'} onClick=${() => { setEditor(null); setShowCreate(false); setCopySite({ conn, site }); }}>复制到…</${Btn}>
         <${Btn} size="sm" kind="danger" disabled=${busyKey === `${conn.profile.id}:${site.id}`} onClick=${() => void (confirm(`在「${panelLabel(conn.profile)}」删除网站 ${site.primaryDomain}？此操作会删除该面板上的站点配置目录。`) ? act(`${conn.profile.id}:${site.id}`, () => conn.client.deleteWebsite(site.id), '网站已删除') : void 0)}>删除</${Btn}>
       </div>`,
     },
@@ -260,7 +263,8 @@ export function OnePanelView({ dash }: { dash: DashProps }) {
       ${picked !== null && targets.length === 0 && html`<div class="warn-box">未选择任何面板。<${Btn} size="sm" kind="ghost" onClick=${() => setPicked(null)}>选择全部面板</${Btn}></div>`}
     </${Card}>
 
-    ${editor && html`<${Editor} key=${`${editor.kind}:${editor.conn.profile.id}:${editor.site.id}`} editor=${editor} onDone=${() => { setEditor(null); void sitesQ.refresh(); }} onCancel=${() => setEditor(null)} />`}
+    ${copySite && html`<${SiteCopyCard} key=${`${copySite.conn.profile.id}:${copySite.site.id}`} source=${copySite} allConns=${conns} onCopied=${() => void sitesQ.refresh()} onClose=${() => setCopySite(null)} />`}
+    ${editor && html`<${Editor} key=${`${editor.kind}:${editor.conn.profile.id}:${editor.site.id}`} editor=${editor} allConns=${conns} onDone=${() => { setEditor(null); void sitesQ.refresh(); }} onCancel=${() => setEditor(null)} />`}
     ${showCreate && html`<${CreateProxyForm} targets=${targets} sites=${sitesQ.data ?? []} router=${dash.selected?.ctx ?? null} onDeployed=${() => void sitesQ.refresh()} onCancel=${() => setShowCreate(false)} />`}
 
     <${Card} title="网站" subtitle=${`${filtered.length} / ${rows.length} 个${sitesQ.error ? ' · 刷新失败：' + sitesQ.error : ''}`} actions=${html`<${Btn} kind="primary" disabled=${targets.length === 0} onClick=${() => setShowCreate(true)}>新建反向代理</${Btn}>`}>
@@ -782,6 +786,7 @@ function QuickAddProxy({ targets, sites, router, onDeployed, onMore }: { targets
 
 interface EditorProps {
   editor: EditorState;
+  allConns: PanelConn[];
   onDone: () => void;
   onCancel: () => void;
 }
@@ -793,9 +798,100 @@ function Editor(props: EditorProps) {
   return html`<${DomainEditor} ...${props} />`;
 }
 
-const editorTitle = (p: EditorProps, label: string): string => `${label} · ${p.editor.site.primaryDomain} · ${panelLabel(p.editor.conn.profile)}`;
+const COPY_BADGE: Record<CopyOutcome['status'], { tone: 'ok' | 'warn' | 'bad'; label: string }> = {
+  ok: { tone: 'ok', label: '成功' },
+  skip: { tone: 'warn', label: '跳过' },
+  error: { tone: 'bad', label: '失败' },
+};
 
-const editorActions = (p: EditorProps) => html`<${Btn} size="sm" kind="ghost" onClick=${p.onCancel}>关闭</${Btn}>`;
+function SiteCopyCard({ source, allConns, onCopied, onClose }: { source: SiteRow; allConns: PanelConn[]; onCopied: () => void; onClose: () => void }) {
+  const others = allConns.filter((c) => c.profile.id !== source.conn.profile.id);
+  const onlineIds = others.filter(isOnline).map((c) => c.profile.id);
+  const [selected, setSelected] = useState<string[]>(() => onlineIds);
+  const [matchHttps, setMatchHttps] = useState(source.site.protocol === 'HTTPS');
+  const [busy, setBusy] = useState(false);
+  const [results, setResults] = useState<{ id: string; label: string; outcome: CopyOutcome }[] | null>(null);
+
+  const onlineKey = onlineIds.join('|');
+  useEffect(() => {
+    setSelected((prev) => prev.filter((id) => onlineIds.includes(id)));
+  }, [onlineKey]);
+
+  const toggle = (id: string, on: boolean) => setSelected((prev) => (on ? [...new Set([...prev, id])] : prev.filter((x) => x !== id)));
+
+  const run = async () => {
+    const picked = others.filter((c): c is Online => isOnline(c) && selected.includes(c.profile.id));
+    if (picked.length === 0) return;
+    setBusy(true);
+    setResults([]);
+    const out: { id: string; label: string; outcome: CopyOutcome }[] = [];
+    for (const target of picked) {
+      const label = panelLabel(target.profile);
+      try {
+        const outcome = await copyPanelWebsite(source.conn.client, source.site, target.client, { matchHttps });
+        out.push({ id: target.profile.id, label, outcome });
+      } catch (e) {
+        out.push({ id: target.profile.id, label, outcome: { status: 'error', message: errMsg(e) } });
+      }
+      setResults([...out]);
+    }
+    setBusy(false);
+    const okCount = out.filter((x) => x.outcome.status === 'ok').length;
+    const errCount = out.filter((x) => x.outcome.status === 'error').length;
+    toast(errCount > 0 && okCount === 0 ? 'error' : 'ok', `复制完成：成功 ${okCount} · 跳过 ${out.length - okCount - errCount} · 失败 ${errCount}`);
+    if (okCount > 0) onCopied();
+  };
+
+  return html`<${Card} title=${`复制网站到其他 1Panel：${source.site.primaryDomain}`} subtitle=${`源面板：${panelLabel(source.conn.profile)} · 会一并复制附加域名、反代目标与启用的附加反代规则`} actions=${html`<${Btn} size="sm" kind="ghost" disabled=${busy} onClick=${onClose}>关闭</${Btn}>`}>
+    ${others.length === 0
+      ? html`<div class="info-box">还没有其他 1Panel 面板，请先在 <a href="#settings">设置</a> 中添加。</div>`
+      : html`<div>
+          <div class="row between mb">
+            <label class="checkbox small">
+              <input type="checkbox" disabled=${busy || source.site.protocol !== 'HTTPS'} checked=${matchHttps} onChange=${(e: InputEvent) => setMatchHttps((e.currentTarget as HTMLInputElement).checked)} />
+              <span>${source.site.protocol === 'HTTPS' ? '自动匹配目标面板已有 HTTPS 证书（无匹配则先以 HTTP 创建）' : '源站点未启用 HTTPS（将按 HTTP 创建）'}</span>
+            </label>
+            <div class="row">
+              <${Btn} size="sm" kind="ghost" disabled=${busy || onlineIds.length === 0} onClick=${() => setSelected(onlineIds)}>全选可用</${Btn}>
+              <${Btn} size="sm" kind="ghost" disabled=${busy || selected.length === 0} onClick=${() => setSelected([])}>清空</${Btn}>
+            </div>
+          </div>
+          <div class="panel-list">
+            ${others.map((c) => {
+              const off = !isOnline(c);
+              const checked = !off && selected.includes(c.profile.id);
+              return html`<label key=${c.profile.id} class=${cls('panel-item', off ? 'off' : 'clickable', checked && 'picked')}>
+                <div class="row" style="gap:6px">
+                  <input type="checkbox" disabled=${off || busy} checked=${checked} onChange=${(e: InputEvent) => toggle(c.profile.id, (e.currentTarget as HTMLInputElement).checked)} />
+                  <${Dot} status=${off ? 'bad' : 'ok'} />
+                  <strong>${panelLabel(c.profile)}</strong>
+                </div>
+                <div class=${`small ${off ? 'tone-bad' : 'muted mono'}`}>${off ? (c.error ?? '未连接') : `${c.profile.baseUrl} · /api/${c.client.version}`}</div>
+              </label>`;
+            })}
+          </div>
+          <div class="row mt">
+            <${Btn} kind="primary" disabled=${busy || selected.length === 0} onClick=${() => void run()}>${busy ? html`<${Spinner} />` : `复制到 ${selected.length} 台 1Panel`}</${Btn}>
+            <${Btn} kind="ghost" disabled=${busy} onClick=${onClose}>取消</${Btn}>
+          </div>
+          ${results && results.length > 0 && html`<div class="mt small" style="display:flex;flex-direction:column;gap:4px">
+            ${results.map((r) => {
+              const b = COPY_BADGE[r.outcome.status];
+              return html`<div key=${r.id} class="row" style="gap:6px">
+                <${Badge} tone=${b.tone}>${b.label}</${Badge}>
+                <strong>${r.label}</strong>
+                <span class=${r.outcome.status === 'error' ? 'tone-bad' : 'muted'}>${r.outcome.message}</span>
+                ${r.outcome.url && html`<a href=${r.outcome.url} target="_blank" rel="noreferrer">打开网站 ↗</a>`}
+              </div>`;
+            })}
+          </div>`}
+        </div>`}
+  </${Card}>`;
+}
+
+const editorTitle = (p: Pick<EditorProps, 'editor' | 'onDone' | 'onCancel'>, label: string): string => `${label} · ${p.editor.site.primaryDomain} · ${panelLabel(p.editor.conn.profile)}`;
+
+const editorActions = (p: Pick<EditorProps, 'editor' | 'onDone' | 'onCancel'>) => html`<${Btn} size="sm" kind="ghost" onClick=${p.onCancel}>关闭</${Btn}>`;
 
 async function runEdit(busy: (on: boolean) => void, fail: (msg: string) => void, fn: () => Promise<unknown>, okText: string, after?: () => unknown) {
   busy(true);
@@ -1038,11 +1134,12 @@ function HttpsEditor({ editor, onDone, onCancel }: EditorProps) {
   </${Card}>`;
 }
 
-function DomainEditor({ editor, onDone, onCancel }: EditorProps) {
+function DomainEditor({ editor, allConns, onDone, onCancel }: EditorProps) {
   const { client } = editor.conn;
   const site = editor.site;
   const q = useAsync(() => client.domains(site.id), [client, site.id]);
   const [text, setText] = useState('');
+  const [copyDomain, setCopyDomain] = useState<PanelDomain | null>(null);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   const domains = q.data ?? [];
@@ -1054,12 +1151,16 @@ function DomainEditor({ editor, onDone, onCancel }: EditorProps) {
     { title: '端口', render: (d) => String(d.port || port || '默认') },
     {
       title: '',
-      render: (d) => html`<${Btn} size="sm" kind="danger" disabled=${busy || domains.length <= 1} title=${domains.length <= 1 ? '至少保留一个域名' : '删除域名'} onClick=${() => void (confirm(`删除域名 ${d.domain}？`) ? runEdit(setBusy, setMsg, () => client.deleteDomain(d.id), '域名已删除', () => q.refresh()) : void 0)}>删除</${Btn}>`,
+      render: (d) => html`<div class="cell-actions">
+        <${Btn} size="sm" kind="ghost" disabled=${busy} onClick=${() => setCopyDomain(d)}>复制到…</${Btn}>
+        <${Btn} size="sm" kind="danger" disabled=${busy || domains.length <= 1} title=${domains.length <= 1 ? '至少保留一个域名' : '删除域名'} onClick=${() => void (confirm(`删除域名 ${d.domain}？`) ? runEdit(setBusy, setMsg, () => client.deleteDomain(d.id), '域名已删除', () => q.refresh()) : void 0)}>删除</${Btn}>
+      </div>`,
     },
   ];
   return html`<${Card} title=${editorTitle({ editor, onDone, onCancel }, '域名')} subtitle="为一个网站绑定多个域名或泛域名" actions=${editorActions({ editor, onDone, onCancel })}>
     ${q.error && html`<${ErrorBox} error=${q.error} onRetry=${q.refresh} />`}
     <${DataTable} columns=${cols} rows=${domains} rowKey=${(d: PanelDomain) => `${d.id}:${d.domain}`} empty=${q.loading ? '加载中…' : ''} compact />
+    ${copyDomain && html`<${DomainCopyPanel} key=${`${copyDomain.id}:${copyDomain.domain}`} domain=${copyDomain} sourceConn=${editor.conn} sourceSite=${site} allConns=${allConns} onClose=${() => setCopyDomain(null)} />`}
     <div class="form-grid mt">
       <${Field} label="新增域名（每行一个）" hint=${list.some((d) => !isValidSiteDomain(d)) ? '存在格式无效的域名' : port ? `监听端口 ${port}` : '使用面板默认端口'}>
         <textarea value=${text} placeholder=${'www.example.com\n*.example.com'} onInput=${(e: TextAreaEvent) => setText(e.currentTarget.value)}></textarea>
@@ -1070,4 +1171,121 @@ function DomainEditor({ editor, onDone, onCancel }: EditorProps) {
       </div>
     </div>
   </${Card}>`;
+}
+
+function DomainCopyPanel({ domain, sourceConn, sourceSite, allConns, onClose }: { domain: PanelDomain; sourceConn: Online; sourceSite: PanelWebsite; allConns: PanelConn[]; onClose: () => void }) {
+  const others = allConns.filter((c) => c.profile.id !== sourceConn.profile.id);
+  const onlineOthers = others.filter(isOnline);
+  const onlineKey = onlineOthers.map((c) => c.profile.id).join('|');
+  const [selected, setSelected] = useState<string[]>([]);
+  const [targetSiteIds, setTargetSiteIds] = useState<Record<string, number>>({});
+  const [busy, setBusy] = useState(false);
+  const [results, setResults] = useState<{ id: string; label: string; outcome: CopyOutcome }[] | null>(null);
+
+  const sitesQ = useAsync(
+    () =>
+      Promise.all(
+        onlineOthers.map(async (conn) => {
+          try {
+            return { id: conn.profile.id, sites: await conn.client.listWebsites(), error: null };
+          } catch (e) {
+            return { id: conn.profile.id, sites: [] as PanelWebsite[], error: errMsg(e) };
+          }
+        }),
+      ),
+    [onlineKey],
+  );
+
+  useEffect(() => {
+    if (!sitesQ.data) return;
+    const srcHost = hostOnly(sourceSite.primaryDomain).toLowerCase();
+    const srcAlias = sourceSite.alias.toLowerCase();
+    const nextIds: Record<string, number> = {};
+    const autoPick: string[] = [];
+    for (const p of sitesQ.data) {
+      const match =
+        p.sites.find((w) => hostOnly(w.primaryDomain).toLowerCase() === srcHost) ??
+        p.sites.find((w) => w.alias.toLowerCase() === srcAlias);
+      if (match) {
+        nextIds[p.id] = match.id;
+        autoPick.push(p.id);
+      } else if (p.sites[0]) {
+        nextIds[p.id] = p.sites[0].id;
+      }
+    }
+    setTargetSiteIds((prev) => ({ ...nextIds, ...prev }));
+    setSelected((prev) => (prev.length > 0 ? prev.filter((id) => onlineOthers.some((c) => c.profile.id === id)) : autoPick));
+  }, [sitesQ.data]);
+
+  const sitesByPanel = new Map((sitesQ.data ?? []).map((p) => [p.id, p]));
+  const toggle = (id: string, on: boolean) => setSelected((prev) => (on ? [...new Set([...prev, id])] : prev.filter((x) => x !== id)));
+
+  const run = async () => {
+    const picked = onlineOthers.filter((c) => selected.includes(c.profile.id) && targetSiteIds[c.profile.id]);
+    if (picked.length === 0) return;
+    setBusy(true);
+    setResults([]);
+    const out: { id: string; label: string; outcome: CopyOutcome }[] = [];
+    for (const target of picked) {
+      const label = panelLabel(target.profile);
+      const siteId = targetSiteIds[target.profile.id]!;
+      try {
+        const outcome = await copyPanelDomain(target.client, siteId, domain.domain, domain.port);
+        out.push({ id: target.profile.id, label, outcome });
+      } catch (e) {
+        out.push({ id: target.profile.id, label, outcome: { status: 'error', message: errMsg(e) } });
+      }
+      setResults([...out]);
+    }
+    setBusy(false);
+    const okCount = out.filter((x) => x.outcome.status === 'ok').length;
+    const errCount = out.filter((x) => x.outcome.status === 'error').length;
+    toast(errCount > 0 && okCount === 0 ? 'error' : 'ok', `域名复制完成：成功 ${okCount} · 跳过 ${out.length - okCount - errCount} · 失败 ${errCount}`);
+  };
+
+  return html`<div class="info-box mt" style="flex-direction:column;gap:8px">
+    <div class="row between" style="width:100%">
+      <strong>将域名 <span class="mono">${domain.domain}</span> 复制到其他 1Panel 网站</strong>
+      <${Btn} size="sm" kind="ghost" disabled=${busy} onClick=${onClose}>关闭</${Btn}>
+    </div>
+    ${others.length === 0
+      ? html`<div class="small muted">还没有其他 1Panel 面板，请先在 <a href="#settings">设置</a> 中添加。</div>`
+      : html`<div style="width:100%;display:flex;flex-direction:column;gap:6px">
+          ${sitesQ.loading && html`<div class="row small muted"><${Spinner} /> 正在加载目标面板网站列表…</div>`}
+          ${others.map((c) => {
+            const p = sitesByPanel.get(c.profile.id);
+            const off = !isOnline(c) || Boolean(p?.error) || (p !== undefined && p.sites.length === 0);
+            const checked = !off && selected.includes(c.profile.id);
+            const val = targetSiteIds[c.profile.id] ? String(targetSiteIds[c.profile.id]) : '';
+            return html`<div key=${c.profile.id} class="row" style="gap:8px;width:100%">
+              <label class="checkbox" style="min-width:170px">
+                <input type="checkbox" disabled=${off || busy || !val} checked=${checked} onChange=${(e: InputEvent) => toggle(c.profile.id, (e.currentTarget as HTMLInputElement).checked)} />
+                <strong>${panelLabel(c.profile)}</strong>
+              </label>
+              ${!isOnline(c)
+                ? html`<span class="small tone-bad">${c.error ?? '未连接'}</span>`
+                : p?.error
+                  ? html`<span class="small tone-bad">${p.error}</span>`
+                  : p && p.sites.length === 0
+                    ? html`<span class="small muted">目标面板暂无网站</span>`
+                    : html`<select disabled=${busy || !p} value=${val} onChange=${(e: SelectEvent) => setTargetSiteIds((prev) => ({ ...prev, [c.profile.id]: Number(e.currentTarget.value) }))}>
+                        ${(p?.sites ?? []).map((w) => html`<option key=${w.id} value=${String(w.id)}>${w.primaryDomain}${w.alias && w.alias !== w.primaryDomain ? ` (${w.alias})` : ''}</option>`)}
+                      </select>`}
+            </div>`;
+          })}
+          <div class="row mt">
+            <${Btn} size="sm" kind="primary" disabled=${busy || selected.filter((id) => Boolean(targetSiteIds[id])).length === 0} onClick=${() => void run()}>${busy ? html`<${Spinner} />` : `复制到 ${selected.filter((id) => Boolean(targetSiteIds[id])).length} 台 1Panel`}</${Btn}>
+          </div>
+          ${results && results.length > 0 && html`<div class="small" style="display:flex;flex-direction:column;gap:4px">
+            ${results.map((r) => {
+              const b = COPY_BADGE[r.outcome.status];
+              return html`<div key=${r.id} class="row" style="gap:6px">
+                <${Badge} tone=${b.tone}>${b.label}</${Badge}>
+                <strong>${r.label}</strong>
+                <span class=${r.outcome.status === 'error' ? 'tone-bad' : 'muted'}>${r.outcome.message}</span>
+              </div>`;
+            })}
+          </div>`}
+        </div>`}
+  </div>`;
 }

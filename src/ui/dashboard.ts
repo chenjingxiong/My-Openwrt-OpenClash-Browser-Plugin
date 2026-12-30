@@ -114,8 +114,8 @@ export function Dashboard() {
       </div>
       ${routersQ.error && html`<${ErrorBox} error=${routersQ.error} onRetry=${routersQ.refresh} />`}
       ${view === 'overview' ? html`<${Overview} ...${viewProps} />` : null}
-      ${view === 'dhcp' && selected && html`<${DhcpView} ctx=${selected.ctx} error=${selected.error} settings=${settings} />`}
-      ${view === 'dns' && selected && html`<${DnsView} ctx=${selected.ctx} error=${selected.error} settings=${settings} />`}
+      ${view === 'dhcp' && selected && html`<${DhcpView} ctx=${selected.ctx} error=${selected.error} settings=${settings} routers=${routers} />`}
+      ${view === 'dns' && selected && html`<${DnsView} ctx=${selected.ctx} error=${selected.error} settings=${settings} routers=${routers} />`}
       ${view === 'clash' && selected && html`<${ClashView} ctx=${selected.ctx} error=${selected.error} settings=${settings} reloadRouter=${viewProps.dash.reload} />`}
       ${view === 'onepanel' && html`<${OnePanelView} dash=${viewProps.dash} />`}
       ${view === 'settings' && html`<${SettingsView} dash=${viewProps.dash} />`}
