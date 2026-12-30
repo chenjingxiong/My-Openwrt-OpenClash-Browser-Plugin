@@ -568,13 +568,13 @@ async function handleHideOverlay(scope: 'site' | 'global', hostRaw: string): Pro
   const settings = await loadSettings();
   const o = settings.prefs.overlay;
   if (scope === 'global') {
-    await saveSettings({ ...settings, prefs: { ...settings.prefs, overlay: { ...o, enabled: false } } });
+    await saveSettings({ ...settings, prefs: { ...settings.prefs, overlay: { ...o, enabled: false } }, configUpdatedAt: new Date().toISOString() });
     return;
   }
   const host = normalizeHostKey(hostRaw);
   if (!host) return;
   const hiddenHosts = o.hiddenHosts.includes(host) ? o.hiddenHosts : [...o.hiddenHosts, host];
-  await saveSettings({ ...settings, prefs: { ...settings.prefs, overlay: { ...o, hiddenHosts } } });
+  await saveSettings({ ...settings, prefs: { ...settings.prefs, overlay: { ...o, hiddenHosts } }, configUpdatedAt: new Date().toISOString() });
 }
 
 async function broadcastOverlaySettings(): Promise<void> {

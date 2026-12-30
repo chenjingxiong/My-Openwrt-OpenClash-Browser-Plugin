@@ -7,6 +7,19 @@ import { MANAGED_RULE_NAME_DEFAULT } from './miao/managedRule';
 export type RuleMode = 'local' | 'miao';
 export type Theme = 'auto' | 'dark' | 'light';
 export type OverlayIcon = 'route' | 'globe' | 'shield' | 'dot' | 'count' | 'custom';
+export type SyncMode = 'pull' | 'push' | 'merge';
+
+export interface WebDavSettings {
+  /** WebDAV 文件或目录 URL（不以 .json 结尾时自动拼接默认文件名） */
+  url: string;
+  username: string;
+  /** AES-GCM 加密保存在本地的 WebDAV 密码（仅存本地，不随同步上传） */
+  passwordEnc: string;
+  /** 最近一次成功同步的时间（ISO 8601） */
+  lastSyncAt: string | null;
+  /** 最近一次成功同步的方式 */
+  lastSyncAction: SyncMode | null;
+}
 
 export interface OverlayPrefs {
   /** 访问网页时是否在右上角显示网络连接路径浮窗 */
@@ -67,6 +80,10 @@ export interface Settings {
   /** 1Panel 面板列表（可为空；旧版本已保存的设置会自动补全为空数组） */
   panels: OnePanelProfile[];
   prefs: Prefs;
+  /** WebDAV 配置同步连接信息（仅保存在本地，不随同步内容上传） */
+  webdav: WebDavSettings;
+  /** 可同步配置（routers / miao / panels / prefs）的最近修改时间（ISO 8601） */
+  configUpdatedAt: string | null;
 }
 
 const STORAGE_KEY = 'settings';
@@ -91,6 +108,26 @@ export const DEFAULT_PREFS: Prefs = {
   defaultRuleMode: 'local',
   overlay: { ...DEFAULT_OVERLAY },
 };
+
+export const DEFAULT_WEBDAV: WebDavSettings = {
+  url: '',
+  username: '',
+  passwordEnc: '',
+  lastSyncAt: null,
+  lastSyncAction: null,
+};
+
+function normalizeWebDav(raw: unknown): WebDavSettings {
+  const w = isRecord(raw) ? raw : {};
+  const action = w.lastSyncAction === 'pull' || w.lastSyncAction === 'push' || w.lastSyncAction === 'merge' ? w.lastSyncAction : null;
+  return {
+    url: typeof w.url === 'string' ? w.url.trim() : '',
+    username: typeof w.username === 'string' ? w.username.trim() : '',
+    passwordEnc: typeof w.passwordEnc === 'string' ? w.passwordEnc : '',
+    lastSyncAt: typeof w.lastSyncAt === 'string' && w.lastSyncAt ? w.lastSyncAt : null,
+    lastSyncAction: action,
+  };
+}
 
 export function normalizeOverlayPrefs(raw: unknown): OverlayPrefs {
   const o = isRecord(raw) ? raw : {};
@@ -124,6 +161,8 @@ function normalizeSettings(raw: Settings): Settings {
       defaultRuleMode: p.defaultRuleMode === 'local' || p.defaultRuleMode === 'miao' ? p.defaultRuleMode : DEFAULT_PREFS.defaultRuleMode,
       overlay: normalizeOverlayPrefs(p.overlay),
     },
+    webdav: normalizeWebDav(raw.webdav),
+    configUpdatedAt: typeof raw.configUpdatedAt === 'string' && raw.configUpdatedAt ? raw.configUpdatedAt : null,
   };
 }
 
@@ -165,6 +204,8 @@ async function seedSettings(): Promise<Settings> {
     },
     panels: [],
     prefs: { ...DEFAULT_PREFS, overlay: { ...DEFAULT_OVERLAY } },
+    webdav: { ...DEFAULT_WEBDAV },
+    configUpdatedAt: null,
   };
   for (const p of BUILD_DEFAULTS.onePanel) {
     s.panels.push(await makePanel(p.name, p.baseUrl, p.apiKey, key));
@@ -283,4 +324,13 @@ export async function panelApiKey(s: Settings, profile: OnePanelProfile): Promis
 
 export async function miaoToken(s: Settings): Promise<string> {
   return s.miao.apiTokenEnc ? decryptText(s.miao.apiTokenEnc, s.key) : '';
+}
+
+export async function webdavPassword(s: Settings): Promise<string> {
+  return s.webdav.passwordEnc ? decryptText(s.webdav.passwordEnc, s.key) : '';
+}
+
+/** 判断两次设置变更是否涉及可同步配置（routers / miao / panels / prefs）。 */
+export function hasSyncableChange(prev: Settings, next: Settings): boolean {
+  return prev.routers !== next.routers || prev.miao !== next.miao || prev.panels !== next.panels || prev.prefs !== next.prefs;
 }

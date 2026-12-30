@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { errMsg } from '../lib/util';
-import { loadSettings, saveSettings, type Settings } from '../lib/settings';
+import { hasSyncableChange, loadSettings, saveSettings, type Settings } from '../lib/settings';
 
 export interface AsyncState<T> {
   data: T | null;
@@ -42,8 +42,8 @@ export function useAsync<T>(fn: () => Promise<T>, deps: unknown[], opts: { inter
 export interface SettingsState {
   settings: Settings | null;
   error: string | null;
-  /** 函数式更新并持久化（fn 可为异步，用于加密切面） */
-  update: (fn: (s: Settings) => Settings | Promise<Settings>) => Promise<Settings>;
+  /** 函数式更新并持久化（fn 可为异步，用于加密切面）；preserveTimestamp = true 时不自动刷新 configUpdatedAt */
+  update: (fn: (s: Settings) => Settings | Promise<Settings>, opts?: { preserveTimestamp?: boolean }) => Promise<Settings>;
 }
 
 export function useSettingsState(): SettingsState {
@@ -52,8 +52,10 @@ export function useSettingsState(): SettingsState {
   useEffect(() => {
     loadSettings().then(setSettings, (e) => setError(errMsg(e)));
   }, []);
-  const update = useCallback(async (fn: (s: Settings) => Settings | Promise<Settings>) => {
-    const next = await fn(await loadSettings());
+  const update = useCallback(async (fn: (s: Settings) => Settings | Promise<Settings>, opts?: { preserveTimestamp?: boolean }) => {
+    const prev = await loadSettings();
+    const rawNext = await fn(prev);
+    const next = !opts?.preserveTimestamp && hasSyncableChange(prev, rawNext) ? { ...rawNext, configUpdatedAt: new Date().toISOString() } : rawNext;
     await saveSettings(next);
     setSettings(next);
     return next;

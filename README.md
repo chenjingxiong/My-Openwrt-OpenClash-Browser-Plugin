@@ -190,7 +190,12 @@ npm run check       # 依次执行 typecheck + test + build
 - **规则双模式**：
   - 本地模式：读写 `/etc/openclash/custom/openclash_custom_rules.list` 并重启 OpenClash；
   - 订阅模式：由于启用了加密通道保护的 miaomiaowuX 实例禁用了明文 REST API，插件通过 MCP 端点（`/mcp` + `Bearer` Token，支持 `mmwx_` 个人 API 令牌）调用 `custom_rule_*` 管理托管覆写，再触发路由器更新订阅（移除最后一条规则时自动删除托管覆写）。
-- **本地凭据加密**：路由器密码、Clash API 密钥、miaomiaowuX 令牌与 1Panel API Key 在 `chrome.storage.local` 中以 AES-GCM 密文保存，避免明文落盘。
+- **本地凭据加密**：路由器密码、Clash API 密钥、miaomiaowuX 令牌、1Panel API Key 与 WebDAV 密码在 `chrome.storage.local` 中以 AES-GCM 密文保存，避免明文落盘。
+- **WebDAV 配置同步**：在「设置 → WebDAV 配置同步」中配置 WebDAV 路径（支持目录或 `.json` 文件 URL，目录自动拼接 `openwrt-assistant-config.json`、上传时按需 `MKCOL` 建目录）及用户名 / 密码后，支持三种同步策略：
+  - **两者合并**：按 `id` 或规范化地址匹配去重，保留双方独有路由器与 1Panel，冲突项以较新修改为准并补全空字段，浮窗隐藏站点取并集；合并后同时更新本地并回传云端。
+  - **采用云端**：以云端配置覆盖本地配置（保留本机 WebDAV 连接信息）。
+  - **上传本地**：以当前本地配置覆盖上传到云端。
+  - 同步文件不包含本机加密密钥与 WebDAV 连接信息，导入时使用本机密钥重新加密；因同步内容包含各服务凭据，建议使用 HTTPS WebDAV 地址。
 - **1Panel 面板通信**：直连面板 REST 接口（`/api/v2` 优先，其次 `/api/v1`），请求头 `1Panel-Token`（内置 MD5 实现，WebCrypto 不提供 MD5）与 `1Panel-Timestamp`；创建反向代理站点调用 `POST /websites`，证书申请 `POST /websites/ssl` 为面板端异步任务，插件轮询 `GET /websites/ssl/:id` 直至 `ready` 后再通过 `POST /websites/:id/https` 绑定；多面板下发逐台顺序执行、互不影响。
 
 ## 兼容性说明

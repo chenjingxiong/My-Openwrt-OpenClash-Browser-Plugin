@@ -4,12 +4,14 @@ import { useState } from 'preact/hooks';
 import { MiaoClient, ping } from '../../lib/miao/client';
 import { connectPanel } from '../../lib/onepanel/client';
 import { connectRouter } from '../../lib/router';
-import { hostDisplayName, miaoToken, normalizeBaseUrl, normalizeOverlayPrefs, DEFAULT_OVERLAY, withRouter, withoutRouter, panelApiKey, withPanel, withoutPanel, type OnePanelProfile, type OverlayIcon, type OverlayPrefs, type RouterProfile, type RuleMode, type Settings, type Theme } from '../../lib/settings';
+import { WebDavClient, resolveWebDavFileUrl } from '../../lib/webdav/client';
+import { executeSync, fetchCloudSnapshot, formatSyncSummary, type SyncSnapshot } from '../../lib/webdav/sync';
+import { hostDisplayName, miaoToken, normalizeBaseUrl, normalizeOverlayPrefs, DEFAULT_OVERLAY, withRouter, withoutRouter, panelApiKey, withPanel, withoutPanel, webdavPassword, type OnePanelProfile, type OverlayIcon, type OverlayPrefs, type RouterProfile, type RuleMode, type Settings, type SyncMode, type Theme } from '../../lib/settings';
 import { OVERLAY_ICON_OPTIONS, overlayIconLabel, overlayIconSvg } from '../../lib/overlayProtocol';
 import { MANAGED_RULE_NAME_DEFAULT } from '../../lib/miao/managedRule';
 import { decryptText, encryptText } from '../../lib/crypto';
 import { APP_VERSION } from '../../lib/defaults';
-import { errMsg } from '../../lib/util';
+import { errMsg, fmtTime } from '../../lib/util';
 import type { DashProps } from '../dashboard';
 import { Badge, Btn, Card, DataTable, Dot, Field, Spinner, type Column, type InputEvent, type SelectEvent } from '../components';
 import { toast } from '../hooks';
@@ -33,9 +35,10 @@ export function SettingsView({ dash }: { dash: DashProps }) {
     <${RoutersSection} dash=${dash} />
     <${MiaoSection} dash=${dash} />
     <${PanelsSection} dash=${dash} />
+    <${WebDavSection} dash=${dash} />
     <${OverlaySection} dash=${dash} />
     <${PrefsSection} dash=${dash} />
-    <${Card} title="关于"><div class="kv"><dt>版本</dt><dd>v${APP_VERSION}</dd><dt>项目</dt><dd><a href="https://github.com/chenjingxiong/My-Openwrt-OpenClash-Browser-Plugin" target="_blank" rel="noreferrer">My-Openwrt-OpenClash-Browser-Plugin</a></dd><dt>权限说明</dt><dd>路由器、订阅服务器与 1Panel 面板的凭据以 AES-GCM 密文保存在插件本地存储，密钥与密文同存，用于防止明文泄露。</dd></div></${Card}>
+    <${Card} title="关于"><div class="kv"><dt>版本</dt><dd>v${APP_VERSION}</dd><dt>项目</dt><dd><a href="https://github.com/chenjingxiong/My-Openwrt-OpenClash-Browser-Plugin" target="_blank" rel="noreferrer">My-Openwrt-OpenClash-Browser-Plugin</a></dd><dt>权限说明</dt><dd>路由器、订阅服务器、1Panel 面板与 WebDAV 的凭据以 AES-GCM 密文保存在插件本地存储，密钥与密文同存，用于防止明文泄露。</dd></div></${Card}>
   </div>`;
 }
 
@@ -267,6 +270,142 @@ function PanelsSection({ dash }: { dash: DashProps }) {
         ${test && html`<span class=${`small ${test.ok ? '' : 'tone-bad'}`}>${test.text}</span>`}
       </div>
     </div>`}
+  </${Card}>`;
+}
+
+const SYNC_MODE_OPTIONS: { value: SyncMode; label: string; desc: string }[] = [
+  { value: 'merge', label: '两者合并', desc: '保留双方独有路由器与 1Panel，冲突项以较新修改为准并补全空字段，合并后更新本地并回传云端。' },
+  { value: 'pull', label: '采用云端', desc: '用云端配置完整覆盖本地路由器、miaomiaowuX、1Panel 与偏好设置（保留本机 WebDAV 连接信息）。' },
+  { value: 'push', label: '上传本地', desc: '用当前本地配置完整覆盖上传到云端 WebDAV 文件（不含本机加密密钥与 WebDAV 连接信息）。' },
+];
+
+const syncModeLabel = (mode: SyncMode) => SYNC_MODE_OPTIONS.find((o) => o.value === mode)?.label ?? mode;
+
+type CloudState =
+  | { status: 'unknown' }
+  | { status: 'empty' }
+  | { status: 'exists'; snapshot: SyncSnapshot };
+
+function WebDavSection({ dash }: { dash: DashProps }) {
+  const w = dash.settings.webdav;
+  const [url, setUrl] = useState(w.url);
+  const [username, setUsername] = useState(w.username);
+  const [password, setPassword] = useState('');
+  const [mode, setMode] = useState<SyncMode>('merge');
+  const [cloud, setCloud] = useState<CloudState>({ status: 'unknown' });
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const resolvedUrl = (() => {
+    if (!url.trim()) return '';
+    try {
+      return resolveWebDavFileUrl(url);
+    } catch {
+      return '';
+    }
+  })();
+
+  const save = async (): Promise<Settings> => {
+    const cleanUrl = url.trim();
+    if (!cleanUrl) throw new Error('请填写 WebDAV 路径');
+    resolveWebDavFileUrl(cleanUrl);
+    const saved = await dash.update(
+      async (s) => ({
+        ...s,
+        webdav: {
+          ...s.webdav,
+          url: cleanUrl,
+          username: username.trim(),
+          passwordEnc: password ? await encryptText(password, s.key) : s.webdav.passwordEnc,
+        },
+      }),
+      { preserveTimestamp: true },
+    );
+    setPassword('');
+    return saved;
+  };
+
+  const makeClient = async (s: Settings): Promise<WebDavClient> =>
+    new WebDavClient({
+      url: s.webdav.url,
+      username: s.webdav.username,
+      password: await webdavPassword(s),
+    });
+
+  const test = async () => {
+    setBusy(true);
+    setMsg(null);
+    try {
+      const s = await save();
+      const snapshot = await fetchCloudSnapshot(await makeClient(s));
+      if (!snapshot) {
+        setCloud({ status: 'empty' });
+        setMsg({ ok: true, text: '连接成功：云端尚无同步文件，首次同步请选择「上传本地」或「两者合并」' });
+      } else {
+        setCloud({ status: 'exists', snapshot });
+        setMsg({ ok: true, text: `连接成功：云端已有配置（${fmtTime(snapshot.updatedAt)} · ${formatSyncSummary(snapshot.data)}）` });
+      }
+    } catch (e) {
+      setMsg({ ok: false, text: `连接失败：${errMsg(e)}` });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const runSync = async () => {
+    if (mode === 'pull' && !confirm('确定用云端配置覆盖本地配置吗？\n（本地路由器、miaomiaowuX、1Panel 与偏好设置会被替换，本机 WebDAV 连接信息保留）')) return;
+    if (mode === 'push' && cloud.status === 'exists' && !confirm(`云端已有配置（${fmtTime(cloud.snapshot.updatedAt)}），确定用本地配置覆盖云端吗？`)) return;
+    setBusy(true);
+    setMsg(null);
+    try {
+      const s = await save();
+      const result = await executeSync(s, await makeClient(s), mode);
+      await dash.update(() => result.settings, { preserveTimestamp: true });
+      setCloud({ status: 'exists', snapshot: result.snapshot });
+      setMsg({ ok: true, text: result.message });
+      toast('ok', result.message);
+      if (mode === 'pull' || mode === 'merge') dash.reload();
+    } catch (e) {
+      const text = `同步失败：${errMsg(e)}`;
+      setMsg({ ok: false, text });
+      toast('error', text);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const modeDesc = SYNC_MODE_OPTIONS.find((o) => o.value === mode)?.desc ?? '';
+  const localSummary = `${dash.settings.routers.length} 台路由器 · ${dash.settings.panels.length} 个 1Panel · miaomiaowuX ${dash.settings.miao.baseUrl && dash.settings.miao.apiTokenEnc ? '已配置' : '未配置'}`;
+
+  return html`<${Card} title="WebDAV 配置同步" subtitle="在多台设备间同步路由器、miaomiaowuX、1Panel 与界面偏好设置">
+    <div class="form-grid">
+      <${Field} label="WebDAV 路径" hint=${resolvedUrl ? `同步文件：${resolvedUrl}` : '填写目录或 .json 文件地址（需以 http:// 或 https:// 开头）'}>
+        <input class="mono" value=${url} placeholder="https://dav.example.com/dav/openwrt-assistant/" onInput=${(e: InputEvent) => { setUrl(e.currentTarget.value); setCloud({ status: 'unknown' }); }} />
+      </${Field}>
+      <${Field} label="用户名" hint="匿名服务可留空">
+        <input value=${username} autocomplete="username" onInput=${(e: InputEvent) => { setUsername(e.currentTarget.value); setCloud({ status: 'unknown' }); }} />
+      </${Field}>
+      <${Field} label="密码" hint=${w.passwordEnc ? '已保存（留空不改）' : '支持应用专用密码；匿名服务可留空'}>
+        <input type="password" value=${password} autocomplete="new-password" onInput=${(e: InputEvent) => setPassword(e.currentTarget.value)} />
+      </${Field}>
+      <div class="actions">
+        <${Btn} disabled=${busy} onClick=${() => void save().then(() => toast('ok', 'WebDAV 设置已保存'), (e) => toast('error', errMsg(e)))}>保存</${Btn}>
+        <${Btn} disabled=${busy} onClick=${test}>${busy ? html`<${Spinner} />` : '保存并测试'}</${Btn}>
+      </div>
+    </div>
+    <div class="info-box mt" style="flex-direction:column;gap:4px">
+      <div class="small"><strong>本地配置</strong>：${localSummary}${dash.settings.configUpdatedAt ? ` · 修改于 ${fmtTime(dash.settings.configUpdatedAt)}` : ''}</div>
+      <div class="small"><strong>云端配置</strong>：${cloud.status === 'exists' ? `${formatSyncSummary(cloud.snapshot.data)} · 更新于 ${fmtTime(cloud.snapshot.updatedAt)}` : cloud.status === 'empty' ? '尚无同步文件' : '尚未检测（点击「保存并测试」查看）'}</div>
+      ${w.lastSyncAt && html`<div class="small muted">最近同步：${fmtTime(w.lastSyncAt)}${w.lastSyncAction ? `（${syncModeLabel(w.lastSyncAction)}）` : ''}</div>`}
+    </div>
+    <div class="row mt">
+      <div class="seg" role="group" aria-label="同步方式">
+        ${SYNC_MODE_OPTIONS.map((opt) => html`<button type="button" key=${opt.value} class=${mode === opt.value ? 'active' : ''} disabled=${busy} onClick=${() => setMode(opt.value)}>${opt.label}</button>`)}
+      </div>
+      <${Btn} kind="primary" disabled=${busy} onClick=${runSync}>${busy ? html`<${Spinner} />` : `立即同步（${syncModeLabel(mode)}）`}</${Btn}>
+      ${msg && html`<span class=${`small ${msg.ok ? 'tone-ok' : 'tone-bad'}`}>${msg.text}</span>`}
+    </div>
+    <div class="muted small mt">${modeDesc} 同步文件包含路由器、miaomiaowuX 与 1Panel 凭据（不含本机加密密钥与 WebDAV 连接信息），导入时会用本机密钥重新加密；建议使用 HTTPS WebDAV 地址。</div>
   </${Card}>`;
 }
 
