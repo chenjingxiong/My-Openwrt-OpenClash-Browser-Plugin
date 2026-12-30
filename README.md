@@ -152,6 +152,17 @@
 
 环境要求：Node.js >= 22。
 
+**一键编译到 `dist/`**
+
+仓库根目录提供两个编译脚本，会自动检查 Node.js 版本（>= 22）、在缺少依赖时自动安装依赖，并调用 `npm run build` 编译到 `dist/`（若存在 `local.config.json` 会自动注入为本地默认值）：
+
+- **Windows**：双击 `build.bat`（或在终端执行 `build.bat`）；
+- **Linux**：双击 `build.sh` 并选择「在终端中运行」（或在终端执行 `./build.sh`；若没有执行权限可先运行 `chmod +x build.sh`）。
+
+> 命令行或自动化场景可追加 `--no-pause` 参数（或设置环境变量 `NO_PAUSE=1`）跳过结束时的等待提示。
+
+**命令行构建与检查**
+
 ```bash
 npm ci
 npm run typecheck   # TypeScript 类型检查
