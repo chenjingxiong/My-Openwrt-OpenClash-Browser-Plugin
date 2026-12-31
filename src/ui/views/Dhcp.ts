@@ -1,17 +1,16 @@
 // DHCP 静态绑定（uci dhcp.host）与当前租约（/tmp/dhcp.leases + ARP 在线状态）。
 import { html } from 'htm/preact';
-import { useEffect, useMemo, useState } from 'preact/hooks';
-import { copyDhcpHost, type ConflictPolicy } from '../../lib/copy';
+import { useMemo, useState } from 'preact/hooks';
+import { copyDhcpHost, copyDhcpHosts, type ConflictPolicy } from '../../lib/copy';
 import type { DhcpHost, Lease, OpenWrtApi } from '../../lib/openwrt/api';
 import type { RouterContext } from '../../lib/router';
 import { errMsg, fmtDateTime, isIPv4, isValidMac } from '../../lib/util';
 import type { RouterState } from '../dashboard';
 import { Badge, Btn, Card, DataTable, Dot, ErrorBox, Field, type Column, type InputEvent } from '../components';
-import { RouterCopyCard } from '../copy';
+import { BatchCopyBar, RouterCopyBtn, RowCheck, SelectAllCheck, useSelection } from '../copy';
 import { toast, useAsync } from '../hooks';
 
 type HostDraft = { section: string | null; name: string; mac: string; ip: string };
-type CopyHostItem = { key: string; name: string | null; macs: string[]; ip: string };
 const EMPTY: HostDraft = { section: null, name: '', mac: '', ip: '' };
 
 export function DhcpView({ ctx, error, routers = [] }: { ctx: RouterContext | null; error: string | null; routers?: RouterState[] }) {
@@ -23,10 +22,8 @@ export function DhcpView({ ctx, error, routers = [] }: { ctx: RouterContext | nu
 function DhcpPanel({ ctx, routers }: { ctx: RouterContext; routers: RouterState[] }) {
   const { api } = ctx;
   const [draft, setDraft] = useState<HostDraft>(EMPTY);
-  const [copyItem, setCopyItem] = useState<CopyHostItem | null>(null);
   const [busy, setBusy] = useState(false);
   const otherRouters = routers.filter((r) => r.profile.id !== ctx.profile.id);
-  useEffect(() => setCopyItem(null), [ctx.profile.id]);
   const load = useMemo(
     () => async () => {
       const [uci, leases, arp] = await Promise.all([api.dhcpUci(), api.leases().catch(() => []), api.arp().catch(() => [])]);
@@ -36,6 +33,12 @@ function DhcpPanel({ ctx, routers }: { ctx: RouterContext; routers: RouterState[
   );
   const q = useAsync(load, [ctx], { interval: 30 });
   const d = q.data;
+  const hostKeys = (d?.uci.hosts ?? []).map((h) => h.section);
+  const leaseKeys = (d?.leases ?? []).map((l) => `${l.mac}-${l.ip}`);
+  const hostSel = useSelection(hostKeys);
+  const leaseSel = useSelection(leaseKeys);
+  const pickedHosts = (d?.uci.hosts ?? []).filter((h) => hostSel.has(h.section));
+  const pickedLeases = (d?.leases ?? []).filter((l) => leaseSel.has(`${l.mac}-${l.ip}`));
   const run = async (label: string, fn: () => Promise<void>) => {
     setBusy(true);
     try {
@@ -67,6 +70,11 @@ function DhcpPanel({ ctx, routers }: { ctx: RouterContext; routers: RouterState[
     });
 
   const hostCols: Column<DhcpHost>[] = [
+    {
+      title: html`<${SelectAllCheck} checked=${hostSel.allChecked} indeterminate=${hostSel.someChecked} disabled=${hostKeys.length === 0} onChange=${hostSel.toggleAll} />`,
+      class: 'col-check',
+      render: (h) => html`<${RowCheck} checked=${hostSel.has(h.section)} onChange=${(on: boolean) => hostSel.toggle(h.section, on)} />`,
+    },
     { title: '名称', render: (h) => h.name ?? html`<span class="muted">-</span>` },
     { title: 'MAC', render: (h) => html`<span class="mono">${h.macs.join(' / ')}</span>` },
     { title: 'IP', render: (h) => html`<span class="mono">${h.ip}</span>` },
@@ -75,13 +83,26 @@ function DhcpPanel({ ctx, routers }: { ctx: RouterContext; routers: RouterState[
       title: '',
       render: (h) => html`<div class="cell-actions">
         <${Btn} size="sm" kind="ghost" onClick=${() => setDraft({ section: h.section, name: h.name ?? '', mac: h.macs.join(', '), ip: h.ip })}>编辑</${Btn}>
-        <${Btn} size="sm" kind="ghost" onClick=${() => setCopyItem({ key: `host:${h.section}`, name: h.name, macs: h.macs, ip: h.ip })}>复制到…</${Btn}>
+        <${RouterCopyBtn}
+          title=${`复制到：${h.name || h.macs[0]} → ${h.ip}`}
+          targets=${otherRouters}
+          resetKey=${ctx.profile.id}
+          onExecute=${(targetApi: OpenWrtApi, policy: ConflictPolicy) => copyDhcpHost(targetApi, { name: h.name, macs: h.macs, ip: h.ip }, policy)}
+        />
         <${Btn} size="sm" kind="danger" disabled=${busy} onClick=${() => void (confirm(`删除静态绑定 ${h.name || h.macs[0]} → ${h.ip}？`) ? run('删除静态绑定', async () => { await api.deleteHost(h.section); await api.applyDhcpDns(true); }) : void 0)}>删除</${Btn}>
       </div>`,
     },
   ];
 
   const leaseCols: Column<Lease>[] = [
+    {
+      title: html`<${SelectAllCheck} checked=${leaseSel.allChecked} indeterminate=${leaseSel.someChecked} disabled=${leaseKeys.length === 0} onChange=${leaseSel.toggleAll} />`,
+      class: 'col-check',
+      render: (l) => {
+        const k = `${l.mac}-${l.ip}`;
+        return html`<${RowCheck} checked=${leaseSel.has(k)} onChange=${(on: boolean) => leaseSel.toggle(k, on)} />`;
+      },
+    },
     { title: '主机名', render: (l) => l.host ?? html`<span class="muted">未知</span>` },
     { title: 'IP', render: (l) => html`<span class="mono">${l.ip}</span>` },
     { title: 'MAC', render: (l) => html`<span class="mono">${l.mac}</span>` },
@@ -91,7 +112,12 @@ function DhcpPanel({ ctx, routers }: { ctx: RouterContext; routers: RouterState[
       title: '',
       render: (l) => html`<div class="cell-actions">
         ${d?.uci.hosts.some((h) => h.ip === l.ip) ? null : html`<${Btn} size="sm" kind="ghost" onClick=${() => setDraft({ section: null, name: l.host ?? '', mac: l.mac, ip: l.ip })}>设为静态</${Btn}>`}
-        <${Btn} size="sm" kind="ghost" onClick=${() => setCopyItem({ key: `lease:${l.mac}:${l.ip}`, name: l.host, macs: [l.mac], ip: l.ip })}>复制到…</${Btn}>
+        <${RouterCopyBtn}
+          title=${`复制到：${l.host || l.mac} → ${l.ip}`}
+          targets=${otherRouters}
+          resetKey=${ctx.profile.id}
+          onExecute=${(targetApi: OpenWrtApi, policy: ConflictPolicy) => copyDhcpHost(targetApi, { name: l.host, macs: [l.mac], ip: l.ip }, policy)}
+        />
       </div>`,
     },
   ];
@@ -106,18 +132,28 @@ function DhcpPanel({ ctx, routers }: { ctx: RouterContext; routers: RouterState[
         <div class="actions"><${Btn} kind="primary" disabled=${!canSave} onClick=${submit}>${busy ? html`<span class="spinner"></span>` : draft.section ? '保存' : '添加'}</${Btn}></div>
       </div>
     </${Card}>
-    ${copyItem && html`<${RouterCopyCard}
-      key=${copyItem.key}
-      title=${`复制 DHCP 静态绑定：${copyItem.name || copyItem.macs[0]} → ${copyItem.ip}`}
-      subtitle=${`MAC：${copyItem.macs.join(' / ')} · 复制到目标路由器作为静态绑定，冲突项默认跳过`}
-      targets=${otherRouters}
-      onExecute=${(targetApi: OpenWrtApi, policy: ConflictPolicy) => copyDhcpHost(targetApi, copyItem, policy)}
-      onClose=${() => setCopyItem(null)}
-    />`}
     <${Card} title="当前租约" subtitle=${d ? `${d.leases.length} 条 · 在线状态来自 ARP 表` : ''}>
+      <${BatchCopyBar} count=${leaseSel.count} unit="条租约" onClear=${leaseSel.clear}>
+        <${RouterCopyBtn}
+          key=${`leases:${leaseSel.keys.join('|')}`}
+          title=${`批量复制 ${pickedLeases.length} 条租约为静态绑定`}
+          targets=${otherRouters}
+          resetKey=${ctx.profile.id}
+          onExecute=${(targetApi: OpenWrtApi, policy: ConflictPolicy) => copyDhcpHosts(targetApi, pickedLeases.map((l) => ({ name: l.host, macs: [l.mac], ip: l.ip })), policy)}
+        />
+      </${BatchCopyBar}>
       <${DataTable} columns=${leaseCols} rows=${d?.leases} rowKey=${(l: Lease) => `${l.mac}-${l.ip}`} compact empty=${d ? '当前没有 DHCP 租约' : '加载中…'} />
     </${Card}>
     <${Card} title="静态绑定（DHCP 固定 IP）" subtitle=${d ? `${d.uci.hosts.length} 条 · 修改后立即提交并重载 dnsmasq / odhcpd` : ''}>
+      <${BatchCopyBar} count=${hostSel.count} unit="条绑定" onClear=${hostSel.clear}>
+        <${RouterCopyBtn}
+          key=${`hosts:${hostSel.keys.join('|')}`}
+          title=${`批量复制 ${pickedHosts.length} 条静态绑定`}
+          targets=${otherRouters}
+          resetKey=${ctx.profile.id}
+          onExecute=${(targetApi: OpenWrtApi, policy: ConflictPolicy) => copyDhcpHosts(targetApi, pickedHosts.map((h) => ({ name: h.name, macs: h.macs, ip: h.ip })), policy)}
+        />
+      </${BatchCopyBar}>
       <${DataTable} columns=${hostCols} rows=${d?.uci.hosts} rowKey=${(h: DhcpHost) => h.section} empty=${d ? '还没有静态绑定' : '加载中…'} />
     </${Card}>
     <div class="muted small">每 30 秒自动刷新</div>

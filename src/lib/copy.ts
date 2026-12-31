@@ -1,4 +1,4 @@
-// 跨路由器 / 跨 1Panel 复制辅助逻辑：DHCP 静态绑定、DNS 精确/泛解析、1Panel 反向代理网站与网站域名。
+// 跨路由器 / 跨 1Panel 复制辅助逻辑：DHCP 静态绑定、DNS 精确/泛解析、1Panel 反向代理网站与网站域名（均支持单条与批量）。
 import type { OnePanelClient, PanelWebsite } from './onepanel/client';
 import {
   HTTP_CONFIGS,
@@ -13,7 +13,7 @@ import {
   type HttpConfig,
   type HttpsPlan,
 } from './onepanel/site';
-import type { OpenWrtApi } from './openwrt/api';
+import type { DhcpHost, DnsDomain, OpenWrtApi, WildcardEntry } from './openwrt/api';
 import { errMsg } from './util';
 
 export type CopyStatus = 'ok' | 'skip' | 'error';
@@ -23,6 +23,28 @@ export interface CopyOutcome {
   status: CopyStatus;
   message: string;
   url?: string;
+}
+
+export interface DhcpHostInput {
+  name: string | null;
+  macs: string[];
+  ip: string;
+}
+
+export interface DnsDomainInput {
+  name: string;
+  ip: string;
+}
+
+export interface DnsWildcardInput {
+  domain: string;
+  ip: string;
+}
+
+export interface SiteCopySource {
+  sourcePanelId: string;
+  sourceClient: OnePanelClient;
+  site: PanelWebsite;
 }
 
 const VALID_HTTP_CONFIGS = new Set<string>(HTTP_CONFIGS.map((c) => c.value));
@@ -41,120 +63,241 @@ function isHttpConfig(v: string): v is HttpConfig {
   return VALID_HTTP_CONFIGS.has(v);
 }
 
+function summarizeBatch(
+  label: string,
+  counts: { ok: number; skip: number; error: number },
+  details: string[],
+  singleOutcome?: CopyOutcome,
+): CopyOutcome {
+  if (singleOutcome) return singleOutcome;
+  const parts: string[] = [];
+  if (counts.ok > 0) parts.push(`成功 ${counts.ok}`);
+  if (counts.skip > 0) parts.push(`跳过 ${counts.skip}`);
+  if (counts.error > 0) parts.push(`失败 ${counts.error}`);
+  const summary = parts.length > 0 ? `${label}：${parts.join(' · ')}` : `${label}：无操作`;
+  const detailText = details.length > 0 ? `（${details.slice(0, 3).join('；')}${details.length > 3 ? ` 等 ${details.length} 项` : ''}）` : '';
+  const status: CopyStatus = counts.ok > 0 ? 'ok' : counts.error > 0 ? 'error' : 'skip';
+  return { status, message: `${summary}${detailText}` };
+}
+
 /** 将一条 DHCP 静态绑定复制到目标路由器。 */
-export async function copyDhcpHost(
-  api: OpenWrtApi,
-  source: { name: string | null; macs: string[]; ip: string },
-  policy: ConflictPolicy = 'skip',
-): Promise<CopyOutcome> {
-  const macs = normalizeMacs(source.macs);
-  const ip = source.ip.trim();
-  const name = source.name?.trim() || null;
-  if (macs.length === 0 || !ip) {
-    return { status: 'error', message: '源记录缺少有效的 MAC 或 IP' };
-  }
+export async function copyDhcpHost(api: OpenWrtApi, source: DhcpHostInput, policy: ConflictPolicy = 'skip'): Promise<CopyOutcome> {
+  return copyDhcpHosts(api, [source], policy);
+}
 
+/** 将多条 DHCP 静态绑定批量复制到目标路由器（仅读取 UCI 与重载服务各一次）。 */
+export async function copyDhcpHosts(api: OpenWrtApi, sources: DhcpHostInput[], policy: ConflictPolicy = 'skip'): Promise<CopyOutcome> {
+  if (sources.length === 0) return { status: 'skip', message: '未选择任何静态绑定' };
+  const isSingle = sources.length === 1;
   const uci = await api.dhcpUci();
-  const macSet = new Set(macs);
-  const exact = uci.hosts.find((h) => h.ip.trim() === ip && sameMacSet(normalizeMacs(h.macs), macs));
-  if (exact) {
-    return { status: 'skip', message: `目标路由器已存在相同绑定（${exact.name || macs[0]} → ${ip}）` };
+  const hosts: DhcpHost[] = uci.hosts.map((h) => ({ ...h, macs: [...h.macs] }));
+  const counts = { ok: 0, skip: 0, error: 0 };
+  const details: string[] = [];
+  let changed = false;
+  let lastSingle: CopyOutcome | undefined;
+
+  for (const source of sources) {
+    const macs = normalizeMacs(source.macs);
+    const ip = source.ip.trim();
+    const name = source.name?.trim() || null;
+    const itemLabel = name || macs[0] || ip || '条目';
+    if (macs.length === 0 || !ip) {
+      counts.error++;
+      const msg = '源记录缺少有效的 MAC 或 IP';
+      details.push(`${itemLabel}: ${msg}`);
+      if (isSingle) lastSingle = { status: 'error', message: msg };
+      continue;
+    }
+
+    const macSet = new Set(macs);
+    const exact = hosts.find((h) => h.ip.trim() === ip && sameMacSet(normalizeMacs(h.macs), macs));
+    if (exact) {
+      counts.skip++;
+      const msg = `目标路由器已存在相同绑定（${exact.name || macs[0]} → ${ip}）`;
+      details.push(`${itemLabel}: 已存在`);
+      if (isSingle) lastSingle = { status: 'skip', message: msg };
+      continue;
+    }
+
+    const ipHit = hosts.find((h) => h.ip.trim() === ip);
+    const macHit = hosts.find((h) => normalizeMacs(h.macs).some((m) => macSet.has(m)));
+
+    if (!ipHit && !macHit) {
+      const section = await api.addHost(name, macs, ip);
+      hosts.push({ section, name, macs, ip });
+      changed = true;
+      counts.ok++;
+      if (isSingle) lastSingle = { status: 'ok', message: '已添加并重载 dnsmasq / odhcpd' };
+      continue;
+    }
+
+    if (policy === 'skip') {
+      const reasons: string[] = [];
+      if (ipHit) reasons.push(`IP ${ip} 已绑定给 ${ipHit.name || ipHit.macs[0]}`);
+      if (macHit && macHit.section !== ipHit?.section) reasons.push(`MAC 已绑定到 ${macHit.ip}`);
+      counts.skip++;
+      details.push(`${itemLabel}: 冲突已跳过`);
+      if (isSingle) lastSingle = { status: 'skip', message: reasons.join('；') };
+      continue;
+    }
+
+    if (ipHit && macHit && ipHit.section !== macHit.section) {
+      counts.error++;
+      const msg = 'IP 与 MAC 分别冲突于两条不同绑定，请到目标路由器手动处理';
+      details.push(`${itemLabel}: IP/MAC 双重冲突`);
+      if (isSingle) lastSingle = { status: 'error', message: msg };
+      continue;
+    }
+
+    const target = (ipHit ?? macHit)!;
+    await api.setHost(target.section, { name, macs, ip });
+    target.name = name;
+    target.macs = macs;
+    target.ip = ip;
+    changed = true;
+    counts.ok++;
+    if (isSingle) lastSingle = { status: 'ok', message: `已覆盖原绑定（${ipHit?.name || macHit?.name || macs[0]} → ${ip}）并重载` };
   }
 
-  const ipHit = uci.hosts.find((h) => h.ip.trim() === ip);
-  const macHit = uci.hosts.find((h) => normalizeMacs(h.macs).some((m) => macSet.has(m)));
-
-  if (!ipHit && !macHit) {
-    await api.addHost(name, macs, ip);
-    await api.applyDhcpDns(true);
-    return { status: 'ok', message: '已添加并重载 dnsmasq / odhcpd' };
+  if (changed) await api.applyDhcpDns(true);
+  if (isSingle && lastSingle) {
+    // 单条覆盖时保留原绑定展示文案与此前一致
+    if (lastSingle.status === 'ok' && lastSingle.message.startsWith('已覆盖原绑定')) {
+      const orig = uci.hosts.find((h) => h.ip.trim() === sources[0]!.ip.trim() || normalizeMacs(h.macs).some((m) => normalizeMacs(sources[0]!.macs).includes(m)));
+      if (orig) lastSingle = { status: 'ok', message: `已覆盖原绑定（${orig.name || orig.macs[0]} → ${orig.ip}）并重载` };
+    }
+    return lastSingle;
   }
-
-  if (policy === 'skip') {
-    const reasons: string[] = [];
-    if (ipHit) reasons.push(`IP ${ip} 已绑定给 ${ipHit.name || ipHit.macs[0]}`);
-    if (macHit && macHit.section !== ipHit?.section) reasons.push(`MAC 已绑定到 ${macHit.ip}`);
-    return { status: 'skip', message: reasons.join('；') };
-  }
-
-  if (ipHit && macHit && ipHit.section !== macHit.section) {
-    return { status: 'error', message: 'IP 与 MAC 分别冲突于两条不同绑定，请到目标路由器手动处理' };
-  }
-
-  const target = (ipHit ?? macHit)!;
-  await api.setHost(target.section, { name, macs, ip });
-  await api.applyDhcpDns(true);
-  return { status: 'ok', message: `已覆盖原绑定（${target.name || target.macs[0]} → ${target.ip}）并重载` };
+  return summarizeBatch(`复制 ${sources.length} 条绑定${changed ? '（已重载）' : ''}`, counts, details);
 }
 
 /** 将一条 DNS 精确解析记录复制到目标路由器。 */
-export async function copyDnsDomain(
-  api: OpenWrtApi,
-  source: { name: string; ip: string },
-  policy: ConflictPolicy = 'skip',
-): Promise<CopyOutcome> {
-  const name = source.name.trim().toLowerCase();
-  const ip = source.ip.trim();
-  if (!name || !ip) {
-    return { status: 'error', message: '源记录缺少有效的域名或 IP' };
-  }
+export async function copyDnsDomain(api: OpenWrtApi, source: DnsDomainInput, policy: ConflictPolicy = 'skip'): Promise<CopyOutcome> {
+  return copyDnsDomains(api, [source], policy);
+}
 
+/** 将多条 DNS 精确解析记录批量复制到目标路由器（仅读取 UCI 与重载服务各一次）。 */
+export async function copyDnsDomains(api: OpenWrtApi, sources: DnsDomainInput[], policy: ConflictPolicy = 'skip'): Promise<CopyOutcome> {
+  if (sources.length === 0) return { status: 'skip', message: '未选择任何 DNS 记录' };
+  const isSingle = sources.length === 1;
   const uci = await api.dhcpUci();
-  const hit = uci.domains.find((d) => d.name.trim().toLowerCase() === name);
-  if (hit && hit.ip.trim() === ip) {
-    return { status: 'skip', message: `目标路由器已存在相同记录（${name} → ${ip}）` };
-  }
-  if (hit) {
-    if (policy === 'skip') {
-      return { status: 'skip', message: `已存在同名记录（当前指向 ${hit.ip}）` };
+  const domains: DnsDomain[] = uci.domains.map((d) => ({ ...d }));
+  const counts = { ok: 0, skip: 0, error: 0 };
+  const details: string[] = [];
+  let changed = false;
+  let lastSingle: CopyOutcome | undefined;
+
+  for (const source of sources) {
+    const name = source.name.trim().toLowerCase();
+    const ip = source.ip.trim();
+    if (!name || !ip) {
+      counts.error++;
+      const msg = '源记录缺少有效的域名或 IP';
+      details.push(`${name || '条目'}: ${msg}`);
+      if (isSingle) lastSingle = { status: 'error', message: msg };
+      continue;
     }
-    await api.setDomain(hit.section, name, ip);
-    await api.applyDhcpDns();
-    return { status: 'ok', message: `已覆盖（原 ${hit.ip} → ${ip}）并重载 dnsmasq` };
+
+    const hit = domains.find((d) => d.name.trim().toLowerCase() === name);
+    if (hit && hit.ip.trim() === ip) {
+      counts.skip++;
+      details.push(`${name}: 已存在`);
+      if (isSingle) lastSingle = { status: 'skip', message: `目标路由器已存在相同记录（${name} → ${ip}）` };
+      continue;
+    }
+    if (hit) {
+      if (policy === 'skip') {
+        counts.skip++;
+        details.push(`${name}: 已指向 ${hit.ip}`);
+        if (isSingle) lastSingle = { status: 'skip', message: `已存在同名记录（当前指向 ${hit.ip}）` };
+        continue;
+      }
+      const oldIp = hit.ip;
+      await api.setDomain(hit.section, name, ip);
+      hit.ip = ip;
+      changed = true;
+      counts.ok++;
+      if (isSingle) lastSingle = { status: 'ok', message: `已覆盖（原 ${oldIp} → ${ip}）并重载 dnsmasq` };
+      continue;
+    }
+
+    const section = await api.addDomain(name, ip);
+    domains.push({ section, name, ip });
+    changed = true;
+    counts.ok++;
+    if (isSingle) lastSingle = { status: 'ok', message: '已添加并重载 dnsmasq' };
   }
 
-  await api.addDomain(name, ip);
-  await api.applyDhcpDns();
-  return { status: 'ok', message: '已添加并重载 dnsmasq' };
+  if (changed) await api.applyDhcpDns();
+  return summarizeBatch(`复制 ${sources.length} 条记录${changed ? '（已重载）' : ''}`, counts, details, isSingle ? lastSingle : undefined);
 }
 
 /** 将一条 DNS 泛解析记录复制到目标路由器。 */
-export async function copyDnsWildcard(
-  api: OpenWrtApi,
-  source: { domain: string; ip: string },
-  policy: ConflictPolicy = 'skip',
-): Promise<CopyOutcome> {
-  const domain = source.domain.trim().toLowerCase();
-  const ip = source.ip.trim();
-  if (!domain || !ip) {
-    return { status: 'error', message: '源记录缺少有效的域名后缀或 IP' };
-  }
+export async function copyDnsWildcard(api: OpenWrtApi, source: DnsWildcardInput, policy: ConflictPolicy = 'skip'): Promise<CopyOutcome> {
+  return copyDnsWildcards(api, [source], policy);
+}
 
+/** 将多条 DNS 泛解析记录批量复制到目标路由器（仅读取 UCI 与重载服务各一次）。 */
+export async function copyDnsWildcards(api: OpenWrtApi, sources: DnsWildcardInput[], policy: ConflictPolicy = 'skip'): Promise<CopyOutcome> {
+  if (sources.length === 0) return { status: 'skip', message: '未选择任何泛解析' };
+  const isSingle = sources.length === 1;
   const uci = await api.dhcpUci();
   if (!uci.dnsmasq) {
     return { status: 'error', message: '目标路由器未找到 dnsmasq 配置段' };
   }
-  const hits = uci.wildcards.filter((w) => w.domain.trim().toLowerCase() === domain);
-  if (hits.length === 1 && hits[0]!.ip.trim() === ip) {
-    return { status: 'skip', message: `目标路由器已存在相同泛解析（*.${domain} → ${ip}）` };
-  }
-  if (hits.length > 0) {
-    if (policy === 'skip') {
-      return { status: 'skip', message: `已存在 *.${domain}（当前指向 ${hits.map((h) => h.ip).join(', ')}）` };
+  let wildcards: WildcardEntry[] = uci.wildcards.map((w) => ({ ...w }));
+  const counts = { ok: 0, skip: 0, error: 0 };
+  const details: string[] = [];
+  let changed = false;
+  let lastSingle: CopyOutcome | undefined;
+
+  for (const source of sources) {
+    const domain = source.domain.trim().toLowerCase();
+    const ip = source.ip.trim();
+    if (!domain || !ip) {
+      counts.error++;
+      const msg = '源记录缺少有效的域名后缀或 IP';
+      details.push(`${domain || '条目'}: ${msg}`);
+      if (isSingle) lastSingle = { status: 'error', message: msg };
+      continue;
     }
-    for (const h of hits) {
-      if (h.ip.trim() !== ip) await api.removeWildcard(h.domain, h.ip);
+
+    const hits = wildcards.filter((w) => w.domain.trim().toLowerCase() === domain);
+    if (hits.length === 1 && hits[0]!.ip.trim() === ip) {
+      counts.skip++;
+      details.push(`*.${domain}: 已存在`);
+      if (isSingle) lastSingle = { status: 'skip', message: `目标路由器已存在相同泛解析（*.${domain} → ${ip}）` };
+      continue;
     }
-    if (!hits.some((h) => h.ip.trim() === ip)) {
-      await api.addWildcard(domain, ip);
+    if (hits.length > 0) {
+      if (policy === 'skip') {
+        counts.skip++;
+        details.push(`*.${domain}: 已指向 ${hits.map((h) => h.ip).join(', ')}`);
+        if (isSingle) lastSingle = { status: 'skip', message: `已存在 *.${domain}（当前指向 ${hits.map((h) => h.ip).join(', ')}）` };
+        continue;
+      }
+      for (const h of hits) {
+        if (h.ip.trim() !== ip) await api.removeWildcard(h.domain, h.ip);
+      }
+      if (!hits.some((h) => h.ip.trim() === ip)) {
+        await api.addWildcard(domain, ip);
+      }
+      wildcards = [...wildcards.filter((w) => w.domain.trim().toLowerCase() !== domain), { domain, ip }];
+      changed = true;
+      counts.ok++;
+      if (isSingle) lastSingle = { status: 'ok', message: `已覆盖 *.${domain} → ${ip} 并重载 dnsmasq` };
+      continue;
     }
-    await api.applyDhcpDns();
-    return { status: 'ok', message: `已覆盖 *.${domain} → ${ip} 并重载 dnsmasq` };
+
+    await api.addWildcard(domain, ip);
+    wildcards.push({ domain, ip });
+    changed = true;
+    counts.ok++;
+    if (isSingle) lastSingle = { status: 'ok', message: '已添加并重载 dnsmasq' };
   }
 
-  await api.addWildcard(domain, ip);
-  await api.applyDhcpDns();
-  return { status: 'ok', message: '已添加并重载 dnsmasq' };
+  if (changed) await api.applyDhcpDns();
+  return summarizeBatch(`复制 ${sources.length} 条泛解析${changed ? '（已重载）' : ''}`, counts, details, isSingle ? lastSingle : undefined);
 }
 
 function uniqueAlias(preferred: string, existingAliases: Set<string>): string {
@@ -202,14 +345,16 @@ export async function copyPanelWebsite(
 
   const rootRule = sourceProxies.find((p) => p.match === '/' || p.name === 'root');
   const proxyRaw = rootRule?.proxyPass || sourceSite.proxy;
-  const proxy = normalizeProxyTarget(proxyRaw) ?? (() => {
-    try {
-      const u = new URL(proxyRaw);
-      return `${u.protocol}//${u.host}`;
-    } catch {
-      return null;
-    }
-  })();
+  const proxy =
+    normalizeProxyTarget(proxyRaw) ??
+    (() => {
+      try {
+        const u = new URL(proxyRaw);
+        return `${u.protocol}//${u.host}`;
+      } catch {
+        return null;
+      }
+    })();
   if (!proxy) {
     return { status: 'error', message: '源站点未配置有效的反向代理目标' };
   }
@@ -251,7 +396,6 @@ export async function copyPanelWebsite(
     https,
   });
 
-  // 复制根规则自定义参数（带路径/非默认 Host/SNI/缓存）以及其余已启用的反代路径
   if (rootRule && (rootRule.proxyPass !== proxy || (rootRule.proxyHost && rootRule.proxyHost !== '$host') || rootRule.sni || rootRule.cache)) {
     await targetClient
       .upsertProxy({
@@ -310,20 +454,97 @@ export async function copyPanelWebsite(
   };
 }
 
+/** 将多个反向代理网站批量复制到目标 1Panel 面板（自动跳过已在目标面板上的源站点）。 */
+export async function copyPanelWebsites(
+  sources: SiteCopySource[],
+  targetPanelId: string,
+  targetClient: OnePanelClient,
+  opts: { matchHttps?: boolean } = {},
+): Promise<CopyOutcome> {
+  if (sources.length === 0) return { status: 'skip', message: '未选择任何网站' };
+  const isSingle = sources.length === 1;
+  const counts = { ok: 0, skip: 0, error: 0 };
+  const details: string[] = [];
+  let singleOutcome: CopyOutcome | undefined;
+
+  for (const s of sources) {
+    if (s.sourcePanelId === targetPanelId) {
+      counts.skip++;
+      details.push(`${s.site.primaryDomain}: 已在该面板`);
+      if (isSingle) singleOutcome = { status: 'skip', message: '源站点已在目标面板中' };
+      continue;
+    }
+    try {
+      const outcome = await copyPanelWebsite(s.sourceClient, s.site, targetClient, opts);
+      counts[outcome.status]++;
+      if (outcome.status !== 'ok') details.push(`${s.site.primaryDomain}: ${outcome.message}`);
+      if (isSingle) singleOutcome = outcome;
+    } catch (e) {
+      const msg = errMsg(e);
+      counts.error++;
+      details.push(`${s.site.primaryDomain}: ${msg}`);
+      if (isSingle) singleOutcome = { status: 'error', message: msg };
+    }
+  }
+
+  return summarizeBatch(`复制 ${sources.length} 个网站`, counts, details, isSingle ? singleOutcome : undefined);
+}
+
 /** 将一条域名绑定复制到目标 1Panel 面板上的指定网站。 */
-export async function copyPanelDomain(
+export async function copyPanelDomain(targetClient: OnePanelClient, targetWebsiteId: number, domain: string, port: number): Promise<CopyOutcome> {
+  return copyPanelDomains(targetClient, targetWebsiteId, [{ domain, port }]);
+}
+
+/** 将多条域名绑定批量复制到目标 1Panel 面板上的指定网站（按端口分组写入、自动跳过已存在与批内重复项）。 */
+export async function copyPanelDomains(
   targetClient: OnePanelClient,
   targetWebsiteId: number,
-  domain: string,
-  port: number,
+  items: { domain: string; port: number }[],
 ): Promise<CopyOutcome> {
-  const clean = domain.trim().toLowerCase();
-  if (!clean) return { status: 'error', message: '域名无效' };
+  if (items.length === 0) return { status: 'skip', message: '未选择任何域名' };
+  const isSingle = items.length === 1;
   const existing = await targetClient.domains(targetWebsiteId);
-  if (existing.some((d) => d.domain.trim().toLowerCase() === clean)) {
-    return { status: 'skip', message: `目标网站已绑定域名 ${clean}` };
+  const existingSet = new Set(existing.map((d) => d.domain.trim().toLowerCase()));
+  const fallbackPort = existing[0]?.port ?? 0;
+
+  const byPort = new Map<number, string[]>();
+  const counts = { ok: 0, skip: 0, error: 0 };
+  const details: string[] = [];
+  let singleOutcome: CopyOutcome | undefined;
+
+  for (const item of items) {
+    const clean = item.domain.trim().toLowerCase();
+    if (!clean) {
+      counts.error++;
+      details.push('域名无效');
+      if (isSingle) singleOutcome = { status: 'error', message: '域名无效' };
+      continue;
+    }
+    if (existingSet.has(clean)) {
+      counts.skip++;
+      details.push(`${clean}: 已绑定`);
+      if (isSingle) singleOutcome = { status: 'skip', message: `目标网站已绑定域名 ${clean}` };
+      continue;
+    }
+    existingSet.add(clean);
+    const targetPort = item.port > 0 ? item.port : fallbackPort;
+    const list = byPort.get(targetPort) ?? [];
+    list.push(clean);
+    byPort.set(targetPort, list);
   }
-  const targetPort = port > 0 ? port : (existing[0]?.port ?? 0);
-  await targetClient.addDomains(targetWebsiteId, [clean], targetPort);
-  return { status: 'ok', message: `已绑定域名 ${clean}${targetPort > 0 ? `:${targetPort}` : ''}` };
+
+  for (const [port, list] of byPort) {
+    try {
+      await targetClient.addDomains(targetWebsiteId, list, port);
+      counts.ok += list.length;
+      if (isSingle) singleOutcome = { status: 'ok', message: `已绑定域名 ${list[0]}${port > 0 ? `:${port}` : ''}` };
+    } catch (e) {
+      const msg = errMsg(e);
+      counts.error += list.length;
+      details.push(`${list.join(',')}: ${msg}`);
+      if (isSingle) singleOutcome = { status: 'error', message: msg };
+    }
+  }
+
+  return summarizeBatch(`复制 ${items.length} 个域名`, counts, details, isSingle ? singleOutcome : undefined);
 }

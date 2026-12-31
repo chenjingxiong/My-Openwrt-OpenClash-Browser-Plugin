@@ -40,7 +40,7 @@ export const Empty = ({ children }: { children?: ComponentChildren }) => html`<d
 export const Spinner = () => html`<span class="spinner" aria-label="加载中"></span>`;
 
 export interface Column<T> {
-  title: string;
+  title: ComponentChildren;
   render?: (row: T) => ComponentChildren;
   class?: string;
 }

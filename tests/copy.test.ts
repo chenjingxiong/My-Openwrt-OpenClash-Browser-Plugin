@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { copyDhcpHost, copyDnsDomain, copyDnsWildcard, copyPanelDomain, copyPanelWebsite } from '../src/lib/copy';
+import { copyDhcpHost, copyDhcpHosts, copyDnsDomain, copyDnsDomains, copyDnsWildcard, copyDnsWildcards, copyPanelDomain, copyPanelDomains, copyPanelWebsite, copyPanelWebsites } from '../src/lib/copy';
 import { OnePanelClient, type PanelCertificate, type PanelDomain, type PanelGroup, type PanelProxy, type PanelWebsite } from '../src/lib/onepanel/client';
 import type { DhcpUci, OpenWrtApi } from '../src/lib/openwrt/api';
 
@@ -232,5 +232,80 @@ describe('copyPanelWebsite / copyPanelDomain', () => {
     expect(await copyPanelDomain(dst.client, 7, 'old.example.com', 80)).toMatchObject({ status: 'skip' });
     expect(await copyPanelDomain(dst.client, 7, 'new.example.com', 80)).toMatchObject({ status: 'ok' });
     expect(dst.calls).toEqual(['addDomains:7:new.example.com:p80']);
+  });
+
+  it('batches router DHCP/DNS copies with a single applyDhcpDns reload and handles intra-batch duplicates', async () => {
+    const dhcpTarget = makeMockOpenWrt({ hosts: [{ section: 'h0', name: 'existing', macs: ['aa:aa:aa:aa:aa:aa'], ip: '192.168.1.5' }] });
+    const dhcpRes = await copyDhcpHosts(dhcpTarget.api, [
+      { name: 'existing', macs: ['AA:AA:AA:AA:AA:AA'], ip: '192.168.1.5' },
+      { name: 'a', macs: ['11:11:11:11:11:11'], ip: '192.168.1.11' },
+      { name: 'a-dup', macs: ['11:11:11:11:11:11'], ip: '192.168.1.11' },
+      { name: 'b', macs: ['22:22:22:22:22:22'], ip: '192.168.1.12' },
+    ]);
+    expect(dhcpRes.status).toBe('ok');
+    expect(dhcpRes.message).toContain('成功 2');
+    expect(dhcpRes.message).toContain('跳过 2');
+    expect(dhcpTarget.calls.filter((c) => c === 'apply:true')).toHaveLength(1);
+
+    const dnsTarget = makeMockOpenWrt({ domains: [{ section: 'd0', name: 'old.local', ip: '10.0.0.1' }] });
+    const dnsRes = await copyDnsDomains(
+      dnsTarget.api,
+      [
+        { name: 'old.local', ip: '10.0.0.9' },
+        { name: 'new.local', ip: '10.0.0.2' },
+      ],
+      'overwrite',
+    );
+    expect(dnsRes.status).toBe('ok');
+    expect(dnsRes.message).toContain('成功 2');
+    expect(dnsTarget.calls).toEqual(['setDomain:d0:old.local:10.0.0.9', 'addDomain:new.local:10.0.0.2', 'apply:false']);
+
+    const wildTarget = makeMockOpenWrt({ wildcards: [{ domain: 'a.local', ip: '10.0.0.1' }] });
+    const wildRes = await copyDnsWildcards(
+      wildTarget.api,
+      [
+        { domain: 'a.local', ip: '10.0.0.1' },
+        { domain: 'b.local', ip: '10.0.0.2' },
+      ],
+      'skip',
+    );
+    expect(wildRes.status).toBe('ok');
+    expect(wildRes.message).toContain('成功 1');
+    expect(wildRes.message).toContain('跳过 1');
+    expect(wildTarget.calls).toEqual(['addWildcard:b.local:10.0.0.2', 'apply:false']);
+  });
+
+  it('batches 1Panel websites (skipping self-panel sites) and domains (grouped by port with deduplication)', async () => {
+    const srcA = makeMockPanel({ sites: [sourceSite] });
+    const siteB: PanelWebsite = { ...sourceSite, id: 2, primaryDomain: 'b.example.com', alias: 'b.example.com', protocol: 'HTTP', proxy: 'http://192.168.1.20:8080' };
+    const srcB = makeMockPanel({ sites: [siteB] });
+    const dst = makeMockPanel({});
+
+    const siteBatch = await copyPanelWebsites(
+      [
+        { sourcePanelId: 'pA', sourceClient: srcA.client, site: sourceSite },
+        { sourcePanelId: 'pB', sourceClient: srcB.client, site: siteB },
+      ],
+      'pA',
+      dst.client,
+      { matchHttps: false },
+    );
+    expect(siteBatch.status).toBe('ok');
+    expect(siteBatch.message).toContain('成功 1');
+    expect(siteBatch.message).toContain('跳过 1');
+    expect(dst.calls).toEqual(['create:b.example.com:b.example.com:http://192.168.1.20:8080::p0:g1']);
+
+    const domDst = makeMockPanel({ domainsBySite: { 9: [{ id: 1, domain: 'dup.example.com', port: 80, ssl: false }] } });
+    const domBatch = await copyPanelDomains(domDst.client, 9, [
+      { domain: 'DUP.example.com', port: 80 },
+      { domain: 'one.example.com', port: 80 },
+      { domain: 'two.example.com', port: 80 },
+      { domain: 'one.example.com', port: 80 },
+      { domain: 'alt.example.com', port: 8080 },
+    ]);
+    expect(domBatch.status).toBe('ok');
+    expect(domBatch.message).toContain('成功 3');
+    expect(domBatch.message).toContain('跳过 2');
+    expect(domDst.calls).toEqual(['addDomains:9:one.example.com,two.example.com:p80', 'addDomains:9:alt.example.com:p8080']);
   });
 });

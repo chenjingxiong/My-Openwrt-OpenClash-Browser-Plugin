@@ -149,6 +149,8 @@ input.mono, select.mono { font-family: ui-monospace, Consolas, monospace; font-s
 .table td.num { text-align: right; font-variant-numeric: tabular-nums; }
 .table-scroll { max-height: 420px; overflow: auto; }
 .table input, .table select { padding: 3px 6px; width: 100%; }
+.table th.col-check, .table td.col-check { width: 32px; padding-left: 8px; padding-right: 4px; text-align: center; }
+.table input[type='checkbox'] { width: auto; padding: 0; margin: 0; vertical-align: middle; cursor: pointer; }
 .cell-actions { display: flex; gap: 4px; justify-content: flex-end; }
 .empty { padding: 18px; text-align: center; }
 .error-box { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 8px; background: color-mix(in srgb, var(--bad) 12%, transparent); color: var(--bad); margin: 8px 0; }
@@ -233,3 +235,63 @@ body.popup .target-list { max-height: 130px; }
 .chip:hover, .chip.active { border-color: var(--accent); color: var(--accent); }
 .chip:disabled { opacity: 0.5; cursor: default; }
 textarea.cert { min-height: 110px; }
+
+/* ---------- 就地「复制到…」弹层 ---------- */
+.copy-anchor { position: relative; display: inline-flex; }
+.copy-popover {
+  position: fixed;
+  z-index: 900;
+  width: min(360px, calc(100vw - 16px));
+  max-height: min(420px, calc(100vh - 16px));
+  overflow-y: auto;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: 0 10px 30px rgba(15, 23, 42, 0.22), var(--shadow);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  text-align: left;
+  white-space: normal;
+}
+.copy-pop-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.copy-pop-title { font-size: 12px; font-weight: 600; color: var(--text); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.copy-pop-list { display: flex; flex-direction: column; gap: 6px; }
+.copy-pop-item {
+  width: 100%;
+  text-align: left;
+  font: inherit;
+  color: var(--text);
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  cursor: pointer;
+  transition: border-color 0.12s, background 0.12s;
+}
+.copy-pop-item:hover:not(:disabled) { border-color: var(--accent); background: var(--accent-soft); }
+.copy-pop-item:disabled { cursor: default; opacity: 0.72; }
+.copy-pop-item.static { cursor: default; }
+.copy-pop-item.static:hover { border-color: var(--border); background: var(--bg-elev); }
+.copy-pop-item.is-ok { border-color: color-mix(in srgb, var(--ok) 45%, transparent); opacity: 1; }
+.copy-pop-item.is-skip { border-color: color-mix(in srgb, var(--warn) 45%, transparent); opacity: 1; }
+.copy-pop-item.is-error { border-color: color-mix(in srgb, var(--bad) 45%, transparent); opacity: 1; }
+.copy-pop-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 2px; border-top: 1px solid var(--border); }
+.seg-sm button { padding: 2px 8px; font-size: 11px; }
+.batch-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  margin-bottom: 8px;
+  border-radius: 8px;
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+  font-size: 12px;
+}

@@ -1,19 +1,16 @@
 // DNS：精确解析（uci dhcp.domain）与泛解析（dnsmasq address 列表），改动后提交并重载 dnsmasq。
 import { html } from 'htm/preact';
-import { useEffect, useState } from 'preact/hooks';
-import { copyDnsDomain, copyDnsWildcard, type ConflictPolicy } from '../../lib/copy';
+import { useState } from 'preact/hooks';
+import { copyDnsDomain, copyDnsDomains, copyDnsWildcard, copyDnsWildcards, type ConflictPolicy } from '../../lib/copy';
 import type { DnsDomain, OpenWrtApi, WildcardEntry } from '../../lib/openwrt/api';
 import type { RouterContext } from '../../lib/router';
 import { errMsg, isIPv4, isValidHostname } from '../../lib/util';
 import type { RouterState } from '../dashboard';
 import { Btn, Card, DataTable, ErrorBox, Field, type Column, type InputEvent } from '../components';
-import { RouterCopyCard } from '../copy';
+import { BatchCopyBar, RouterCopyBtn, RowCheck, SelectAllCheck, useSelection } from '../copy';
 import { toast, useAsync } from '../hooks';
 
 type DomainDraft = { section: string | null; name: string; ip: string };
-type CopyDnsItem =
-  | { kind: 'domain'; key: string; name: string; ip: string }
-  | { kind: 'wildcard'; key: string; domain: string; ip: string };
 const EMPTY: DomainDraft = { section: null, name: '', ip: '' };
 
 export function DnsView({ ctx, error, routers = [] }: { ctx: RouterContext | null; error: string | null; routers?: RouterState[] }) {
@@ -26,14 +23,18 @@ function DnsPanel({ ctx, routers }: { ctx: RouterContext; routers: RouterState[]
   const { api } = ctx;
   const [draft, setDraft] = useState<DomainDraft>(EMPTY);
   const [wild, setWild] = useState({ domain: '', ip: '' });
-  const [copyItem, setCopyItem] = useState<CopyDnsItem | null>(null);
   const [busy, setBusy] = useState(false);
   const [resolve, setResolve] = useState<Record<string, string | null>>({});
   const otherRouters = routers.filter((r) => r.profile.id !== ctx.profile.id);
-  useEffect(() => setCopyItem(null), [ctx.profile.id]);
   const q = useAsync(() => api.dhcpUci(), [ctx], { interval: 30 });
   const uci = q.data;
   const dnsmasqName = uci?.dnsmasq?.options.domain;
+  const domainKeys = (uci?.domains ?? []).map((x) => x.section);
+  const wildKeys = (uci?.wildcards ?? []).map((w) => `${w.domain}-${w.ip}`);
+  const domainSel = useSelection(domainKeys);
+  const wildSel = useSelection(wildKeys);
+  const pickedDomains = (uci?.domains ?? []).filter((x) => domainSel.has(x.section));
+  const pickedWilds = (uci?.wildcards ?? []).filter((w) => wildSel.has(`${w.domain}-${w.ip}`));
 
   const run = async (label: string, fn: () => Promise<void>) => {
     setBusy(true);
@@ -71,6 +72,11 @@ function DnsPanel({ ctx, routers }: { ctx: RouterContext; routers: RouterState[]
     });
 
   const domainCols: Column<DnsDomain>[] = [
+    {
+      title: html`<${SelectAllCheck} checked=${domainSel.allChecked} indeterminate=${domainSel.someChecked} disabled=${domainKeys.length === 0} onChange=${domainSel.toggleAll} />`,
+      class: 'col-check',
+      render: (x) => html`<${RowCheck} checked=${domainSel.has(x.section)} onChange=${(on: boolean) => domainSel.toggle(x.section, on)} />`,
+    },
     { title: '域名', render: (x) => html`<span class="mono">${x.name}</span>` },
     { title: 'IP', render: (x) => html`<span class="mono">${x.ip}</span>` },
     {
@@ -82,19 +88,37 @@ function DnsPanel({ ctx, routers }: { ctx: RouterContext; routers: RouterState[]
       title: '',
       render: (x) => html`<div class="cell-actions">
         <${Btn} size="sm" kind="ghost" onClick=${() => setDraft({ section: x.section, name: x.name, ip: x.ip })}>编辑</${Btn}>
-        <${Btn} size="sm" kind="ghost" onClick=${() => setCopyItem({ kind: 'domain', key: `domain:${x.section}`, name: x.name, ip: x.ip })}>复制到…</${Btn}>
+        <${RouterCopyBtn}
+          title=${`复制到：${x.name} → ${x.ip}`}
+          targets=${otherRouters}
+          resetKey=${ctx.profile.id}
+          onExecute=${(targetApi: OpenWrtApi, policy: ConflictPolicy) => copyDnsDomain(targetApi, { name: x.name, ip: x.ip }, policy)}
+        />
         <${Btn} size="sm" kind="danger" disabled=${busy} onClick=${() => void (confirm(`删除 ${x.name} → ${x.ip}？`) ? run('删除 DNS 记录', async () => { await api.deleteDomain(x.section); await api.applyDhcpDns(); }) : void 0)}>删除</${Btn}>
       </div>`,
     },
   ];
   const wildCols: Column<WildcardEntry>[] = [
+    {
+      title: html`<${SelectAllCheck} checked=${wildSel.allChecked} indeterminate=${wildSel.someChecked} disabled=${wildKeys.length === 0} onChange=${wildSel.toggleAll} />`,
+      class: 'col-check',
+      render: (w) => {
+        const k = `${w.domain}-${w.ip}`;
+        return html`<${RowCheck} checked=${wildSel.has(k)} onChange=${(on: boolean) => wildSel.toggle(k, on)} />`;
+      },
+    },
     { title: '域名（含全部子域）', render: (w) => html`<span class="mono">*.${w.domain}</span>` },
     { title: 'IP', render: (w) => html`<span class="mono">${w.ip}</span>` },
     { title: 'uci 写法', render: (w) => html`<span class="mono small muted">address=/${w.domain}/${w.ip}</span>` },
     {
       title: '',
       render: (w) => html`<div class="cell-actions">
-        <${Btn} size="sm" kind="ghost" onClick=${() => setCopyItem({ kind: 'wildcard', key: `wild:${w.domain}:${w.ip}`, domain: w.domain, ip: w.ip })}>复制到…</${Btn}>
+        <${RouterCopyBtn}
+          title=${`复制到：*.${w.domain} → ${w.ip}`}
+          targets=${otherRouters}
+          resetKey=${ctx.profile.id}
+          onExecute=${(targetApi: OpenWrtApi, policy: ConflictPolicy) => copyDnsWildcard(targetApi, { domain: w.domain, ip: w.ip }, policy)}
+        />
         <${Btn} size="sm" kind="danger" disabled=${busy} onClick=${() => void (confirm(`删除泛解析 *.${w.domain} → ${w.ip}？`) ? run('删除泛解析', async () => { await api.removeWildcard(w.domain, w.ip); await api.applyDhcpDns(); }) : void 0)}>删除</${Btn}>
       </div>`,
     },
@@ -111,17 +135,28 @@ function DnsPanel({ ctx, routers }: { ctx: RouterContext; routers: RouterState[]
         <div class="actions"><${Btn} kind="primary" disabled=${!canSave} onClick=${submit}>${busy ? html`<span class="spinner"></span>` : draft.section ? '保存' : '添加'}</${Btn}></div>
       </div>
     </${Card}>
-    ${copyItem && html`<${RouterCopyCard}
-      key=${copyItem.key}
-      title=${copyItem.kind === 'domain' ? `复制 DNS 精确解析：${copyItem.name} → ${copyItem.ip}` : `复制 DNS 泛解析：*.${copyItem.domain} → ${copyItem.ip}`}
-      targets=${otherRouters}
-      onExecute=${(targetApi: OpenWrtApi, policy: ConflictPolicy) => (copyItem.kind === 'domain' ? copyDnsDomain(targetApi, copyItem, policy) : copyDnsWildcard(targetApi, copyItem, policy))}
-      onClose=${() => setCopyItem(null)}
-    />`}
     <${Card} title="精确解析（A 记录）" subtitle=${uci ? `${uci.domains.length} 条 · 修改后立即提交并重载 dnsmasq${dnsmasqName ? ` · 本地域 ${String(dnsmasqName)}` : ''}` : ''}>
+      <${BatchCopyBar} count=${domainSel.count} unit="条记录" onClear=${domainSel.clear}>
+        <${RouterCopyBtn}
+          key=${`domains:${domainSel.keys.join('|')}`}
+          title=${`批量复制 ${pickedDomains.length} 条 DNS 精确解析`}
+          targets=${otherRouters}
+          resetKey=${ctx.profile.id}
+          onExecute=${(targetApi: OpenWrtApi, policy: ConflictPolicy) => copyDnsDomains(targetApi, pickedDomains.map((x) => ({ name: x.name, ip: x.ip })), policy)}
+        />
+      </${BatchCopyBar}>
       <${DataTable} columns=${domainCols} rows=${uci?.domains} rowKey=${(x: DnsDomain) => x.section} empty=${uci ? '还没有 DNS 记录' : '加载中…'} />
     </${Card}>
     <${Card} title="泛解析（整个域名后缀指向同一 IP）" subtitle=${uci ? `${uci.wildcards.length} 条 · 写入 dhcp.@dnsmasq[0].address` : ''}>
+      <${BatchCopyBar} count=${wildSel.count} unit="条泛解析" onClear=${wildSel.clear}>
+        <${RouterCopyBtn}
+          key=${`wilds:${wildSel.keys.join('|')}`}
+          title=${`批量复制 ${pickedWilds.length} 条 DNS 泛解析`}
+          targets=${otherRouters}
+          resetKey=${ctx.profile.id}
+          onExecute=${(targetApi: OpenWrtApi, policy: ConflictPolicy) => copyDnsWildcards(targetApi, pickedWilds.map((w) => ({ domain: w.domain, ip: w.ip })), policy)}
+        />
+      </${BatchCopyBar}>
       <${DataTable} columns=${wildCols} rows=${uci?.wildcards} rowKey=${(w: WildcardEntry) => `${w.domain}-${w.ip}`} empty=${uci ? '还没有泛解析' : '加载中…'} />
       <div class="form-grid mt">
         <${Field} label="域名后缀" hint=${wild.domain && !isValidHostname(wild.domain) ? '域名格式无效' : ''}><input class="mono" value=${wild.domain} placeholder="uecast.cn" onInput=${(e: InputEvent) => setWild({ ...wild, domain: (e.currentTarget as HTMLInputElement).value })} /></${Field}>
